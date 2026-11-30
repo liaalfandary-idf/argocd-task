@@ -1,2 +1,1 @@
-# Argo CD Application manifests (applied with kubectl, not part of the chart)
-applications/
+# Nothing excluded: applications/*.yaml are read by templates/applications.yaml

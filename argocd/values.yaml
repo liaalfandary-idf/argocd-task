@@ -27,6 +27,10 @@ local:
   ingressRoute:
     enabled: true
     entryPoint: websecure
+  # Create the Argo CD Applications in applications/*.yaml as part of this Helm release,
+  # so they are managed by Helm (never kubectl apply them by hand)
+  applications:
+    enabled: true
 
 # Values for the official argo/argo-cd chart
 argo-cd:
