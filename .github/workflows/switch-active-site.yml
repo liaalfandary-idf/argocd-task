@@ -14,7 +14,7 @@ on:
         # Free text, not a dropdown: each app has its own sites (its `sites:` list), and a
         # dropdown would have to list every site of every app. The script rejects a site
         # that isn't one of the app's sites.
-        description: "One of the app's sites (its sites: list, default infra1 infra2), e.g. infra2"
+        description: "New active site, must be one of the app's sites (list, default infra1 infra2), e.g. infra2"
         required: true
         type: string
 
