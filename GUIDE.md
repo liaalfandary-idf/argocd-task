@@ -70,7 +70,7 @@ Argo CD's own Helm chart and the `Application` manifests are in [argocd-platform
 | `charts/web-application/files/styles.css.tpl` | Stylesheet template (accent colours generated from `colors`) |
 | `charts/web-application/files/ca.crt` | **Public** certificate of ArgoCD Local CA (no private key) |
 | `charts/web-application/templates/` | Kubernetes manifests, see [Templates](#templates) |
-| `scripts/setup-cert-manager.sh` | One-time: installs cert-manager, creates the intermediate CA and the `argocd-local-ca` ClusterIssuer |
+| `scripts/setup-cert-manager.sh` | One-time per cluster: creates the intermediate CA and its Secret, the part of cert-manager's setup that can't be in Git (cert-manager and the ClusterIssuer are Argo CD Applications in argocd-platform) |
 | `scripts/issue-tls-cert.sh` | Manual alternative to cert-manager (`tls.certManager.enabled: false`): issues the certificate and creates the namespace and the TLS Secret |
 | `scripts/set-active-site.sh` | Switches the active site of a project/env in Git, then waits until the route has moved, see [Switching the active site](#switching-the-active-site) |
 | `.github/workflows/switch-active-site.yml` | GitHub Actions workflow that runs `set-active-site.sh` for you, see [Switching from GitHub](#switching-from-github-actions-workflow) |
@@ -166,8 +166,9 @@ ArgoCD Local CA (root)          ~/argocd-tls/ca.key, only on the workstation; si
 | | |
 |---|---|
 | Intermediate | `CN=ArgoCD Local Issuing CA`, ECDSA P-256, `CA:TRUE, pathlen:0` (it can't create further CAs), valid 5 years |
-| cert-manager | Helm release `cert-manager` (v1.21.3, with CRDs) in namespace `cert-manager` |
-| ClusterIssuer | `argocd-local-ca` (type `CA`, uses the intermediate's Secret) |
+| cert-manager | Argo CD Application `cert-manager` in argocd-platform (chart v1.21.3, with CRDs) in namespace `cert-manager` |
+| ClusterIssuer | `argocd-local-ca` (type `CA`, uses the intermediate's Secret), rendered by the same Application |
+| Intermediate's Secret | `cert-manager/argocd-local-issuing-ca`, the only manual part: created by `scripts/setup-cert-manager.sh` |
 
 Browsers and clients still only trust the root. nginx sends its certificate together with the
 intermediate (`tls.crt` holds both), so the chain verifies without any client changes. If the
@@ -180,15 +181,26 @@ scripts/setup-cert-manager.sh
 
 #### How cert-manager was added, step by step
 
-The first four steps are in the cluster, done once by `scripts/setup-cert-manager.sh`. The rest are
-in the chart and scripts in this repo.
+The first four steps are in the cluster. Steps 1 and 4 are now the Argo CD Application
+`cert-manager` in argocd-platform (see
+[Platform Applications](#platform-applications-traefik-and-cert-manager)); steps 2 and 3, the
+private key, are done once by `scripts/setup-cert-manager.sh`. The rest are in the chart and
+scripts in this repo.
 
-**Step 1: install cert-manager.** The script installs the official chart with Helm:
+**Step 1: install cert-manager.** At first the script installed the official chart with Helm
+(`helm upgrade --install cert-manager jetstack/cert-manager --version v1.21.3 --set crds.enabled=true`).
+Now `argocd/applications/cert-manager.yaml` in argocd-platform installs the same chart, version and
+values through Argo CD:
 
-```bash
-helm repo add jetstack https://charts.jetstack.io
-helm upgrade --install cert-manager jetstack/cert-manager -n cert-manager --create-namespace \
-  --version v1.21.3 --set crds.enabled=true --wait
+```yaml
+source:
+  repoURL: https://charts.jetstack.io
+  chart: cert-manager
+  targetRevision: v1.21.3
+  helm:
+    valuesObject:
+      crds:
+        enabled: true
 ```
 
 | Installed | What it does |
@@ -198,8 +210,8 @@ helm upgrade --install cert-manager jetstack/cert-manager -n cert-manager --crea
 | Deployment `cert-manager-cainjector` | Injects CA bundles into webhooks (used by cert-manager itself) |
 | CRDs | `Certificate`, `CertificateRequest`, `Issuer`, `ClusterIssuer` (plus `Order`/`Challenge` for ACME, unused here) |
 
-The version is pinned (`CERT_MANAGER_VERSION` in the script), and `crds.enabled=true` makes Helm
-install the CRDs together with the controller.
+The version is pinned (`targetRevision`), and `crds.enabled: true` makes the chart include the
+CRDs, so Argo CD installs and updates them together with the controller.
 
 **Step 2: create the intermediate CA, signed by the root.** This is plain `openssl`, the same way
 the server certificates used to be made:
@@ -234,13 +246,18 @@ kubectl create secret tls argocd-local-issuing-ca -n cert-manager \
 It goes in the `cert-manager` namespace because a `ClusterIssuer` reads its Secret from there.
 `--dry-run … | kubectl apply` creates it, or updates it if it already exists.
 
-**Step 4: create the ClusterIssuer.** This tells cert-manager how to sign:
+**Step 4: create the ClusterIssuer.** This tells cert-manager how to sign. It's in the
+`cert-manager` Application, through the chart's `extraObjects` value (extra manifests the chart
+renders as they are):
 
 ```yaml
 apiVersion: cert-manager.io/v1
 kind: ClusterIssuer
 metadata:
   name: argocd-local-ca
+  annotations:
+    argocd.argoproj.io/sync-wave: "1"     # after cert-manager's deployments are healthy
+    argocd.argoproj.io/sync-options: SkipDryRunOnMissingResource=true
 spec:
   ca:
     secretName: argocd-local-issuing-ca   # sign with this CA's key
@@ -251,7 +268,11 @@ spec:
   creating new namespaces needs.
 - **Type `ca`:** signs with a CA key you provide. Other types are ACME (Let's Encrypt, which needs a
   public domain), Vault, and self-signed.
-- The script waits for `condition=Ready`, which means cert-manager loaded the key and can sign.
+- **Wave `1`:** the webhook must be running to accept a `ClusterIssuer`, so Argo CD creates it
+  only after the deployments (wave 0) are healthy. **`SkipDryRunOnMissingResource`:** on a new
+  cluster the `ClusterIssuer` CRD doesn't exist yet when Argo CD dry-runs the whole sync.
+- `setup-cert-manager.sh` waits for `condition=Ready`, which means cert-manager loaded the key and
+  can sign. Until the Secret exists, the ClusterIssuer exists but isn't Ready.
 
 **Step 5: add a `Certificate` to the chart** (`templates/certificate.yaml`). This is the request,
 one per deployment:
@@ -451,8 +472,44 @@ for kind and Traefik. That repository also holds the `Application` and `Applicat
 (`argocd/applications/*.yaml`), which its Helm release creates, and `issue-argocd-certs.sh`. See its
 README for the chart's files and how to upgrade it.
 
-Argo CD reads only this repository (`argocd-task`), through its deploy key. It never reads
-`argocd-platform`: that repository is applied with `helm upgrade` from your workstation.
+Argo CD reads only this repository (`argocd-task`), through its deploy key, plus the public Helm
+repositories of the platform components below. It never reads `argocd-platform`: that repository is
+applied with `helm upgrade` from your workstation.
+
+#### Platform Applications (Traefik and cert-manager)
+
+The cluster's shared components are Argo CD Applications too, in argocd-platform, so their
+versions and settings are in Git and `selfHeal` undoes manual changes:
+
+| Application | Chart (pinned) | Namespace | Contents |
+|---|---|---|---|
+| `traefik` | `traefik` 43.0.0 from `https://traefik.github.io/charts` | `traefik` | The ingress controller: NodePorts 30080/30443, default IngressClass, the CRD provider for `IngressRouteTCP` |
+| `cert-manager` | `cert-manager` v1.21.3 from `https://charts.jetstack.io` | `cert-manager` | cert-manager with its CRDs, and the ClusterIssuer `argocd-local-ca` (`extraObjects`) |
+
+Both were first installed with `helm install`. Argo CD **adopted** them: the Applications render
+the same chart, version and values, so the first sync changed nothing in the cluster (checked
+first with `helm template … | kubectl diff --server-side`) and no pod restarted. Then the old Helm
+release records (`sh.helm.release.v1.*` Secrets) were deleted, so `helm list` no longer shows
+them and a `helm uninstall` can't delete what Argo CD manages. Never run `helm uninstall` or
+`helm upgrade` on these releases again; change the Application in argocd-platform instead.
+
+Differences from the app Applications:
+
+- **No `resources-finalizer`:** deleting the Application leaves Traefik or cert-manager running.
+  Deleting cert-manager's CRDs would delete every `Certificate` in the cluster, and deleting
+  Traefik would cut off every route, including Argo CD's own UI.
+- **`ServerSideApply=true`:** the CRDs are too large for a normal (client-side) apply.
+- **cert-manager's `startupapicheck` is off:** it's a Helm post-install Job; Argo CD's health
+  checks already wait for the deployments.
+- **The intermediate CA's Secret isn't in Git:** `scripts/setup-cert-manager.sh` creates it.
+
+Traefik also serves Argo CD's UI. If a Traefik change breaks routing, Argo CD itself keeps working
+(it talks to the Kubernetes API, not through Traefik); reach it with
+`kubectl -n argocd port-forward svc/argocd-server 8443:443` and fix or revert the change in Git.
+
+**Building a new cluster:** kind → `helm install argocd` from argocd-platform (it creates every
+Application) → `scripts/setup-cert-manager.sh` → Argo CD installs Traefik and cert-manager, and the
+ApplicationSet deploys the apps, which get their certificates as soon as the ClusterIssuer is Ready.
 
 ### Deploying the charts with Helm
 
@@ -521,6 +578,10 @@ If the namespace doesn't follow the pattern, the chart still renders, and `NOTES
    `argocd repo list` must show "Successful".
 
 ### Step 2: one-time cluster setup for certificates (skip if already done)
+
+cert-manager and the ClusterIssuer come from the `cert-manager` Application in argocd-platform
+(installed with Argo CD's own Helm release). The one thing that can't be in Git is the
+intermediate CA's private key:
 
 ```bash
 scripts/setup-cert-manager.sh

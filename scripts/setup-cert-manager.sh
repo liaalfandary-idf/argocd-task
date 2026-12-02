@@ -1,11 +1,18 @@
 #!/usr/bin/env bash
-# One-time cluster setup so Argo CD deployments get their TLS certificates automatically:
-#   1. installs cert-manager (Helm release "cert-manager" in namespace cert-manager, with CRDs)
-#   2. creates the intermediate "ArgoCD Local Issuing CA", signed once by the root
+# One-time cluster setup: the part of cert-manager's configuration that can't be in Git.
+#
+# cert-manager itself and the ClusterIssuer "argocd-local-ca" are Argo CD Applications in
+# argocd-platform (argocd/applications/cert-manager.yaml). The ClusterIssuer signs with the key
+# in Secret cert-manager/argocd-local-issuing-ca, and a private key never goes in Git, so this
+# script creates that Secret:
+#   1. creates the intermediate "ArgoCD Local Issuing CA", signed once by the root
 #      "ArgoCD Local CA" (~/argocd-tls/ca.key). Only the intermediate's key goes into the
 #      cluster; the root key never leaves this machine.
-#   3. stores it as Secret cert-manager/argocd-local-issuing-ca and creates the ClusterIssuer
-#      "argocd-local-ca" that the chart's Certificate uses
+#   2. stores it as Secret cert-manager/argocd-local-issuing-ca (creating the namespace if
+#      Argo CD hasn't yet), then waits for the ClusterIssuer to be Ready
+#
+# On a new cluster run it any time after Argo CD is installed: until the Secret exists the
+# ClusterIssuer isn't Ready and apps wait for their certificates.
 #
 # Safe to re-run: the intermediate CA is created only if it doesn't exist yet
 # (delete ~/argocd-tls/issuing-ca.* to replace it).
@@ -13,19 +20,12 @@
 # Usage: scripts/setup-cert-manager.sh
 set -euo pipefail
 
-CERT_MANAGER_VERSION="${CERT_MANAGER_VERSION:-v1.21.3}"   # pinned; bump deliberately
 CA_DIR="${CA_DIR:-$HOME/argocd-tls}"
 ISSUER=argocd-local-ca
 SECRET=argocd-local-issuing-ca
 DAYS="${DAYS:-1826}"                                       # 5 years, inside the root's lifetime
 
-# 1. cert-manager
-helm repo add jetstack https://charts.jetstack.io >/dev/null 2>&1 || true
-helm repo update jetstack >/dev/null
-helm upgrade --install cert-manager jetstack/cert-manager -n cert-manager --create-namespace \
-  --version "$CERT_MANAGER_VERSION" --set crds.enabled=true --wait --timeout 5m
-
-# 2. Intermediate CA (ECDSA P-256), signed by the root
+# 1. Intermediate CA (ECDSA P-256), signed by the root
 umask 077
 if [ ! -f "$CA_DIR/issuing-ca.key" ] || [ ! -f "$CA_DIR/issuing-ca.crt" ]; then
   WORK="$(mktemp -d)"; trap 'rm -rf "$WORK"' EXIT
@@ -45,19 +45,13 @@ CNF
   echo "Created $CA_DIR/issuing-ca.{crt,key}"
 fi
 
-# 3. The intermediate as cert-manager's CA, and the ClusterIssuer
+# 2. The intermediate as cert-manager's CA (the ClusterIssuer itself comes from Argo CD)
+kubectl get namespace cert-manager >/dev/null 2>&1 || kubectl create namespace cert-manager
 kubectl create secret tls "$SECRET" -n cert-manager \
   --cert="$CA_DIR/issuing-ca.crt" --key="$CA_DIR/issuing-ca.key" \
   --dry-run=client -o yaml | kubectl apply -f -
-kubectl apply -f - <<YAML
-apiVersion: cert-manager.io/v1
-kind: ClusterIssuer
-metadata:
-  name: $ISSUER
-spec:
-  ca:
-    secretName: $SECRET
-YAML
+echo "Waiting for ClusterIssuer $ISSUER (created by Argo CD's cert-manager Application)..."
+until kubectl get clusterissuer "$ISSUER" >/dev/null 2>&1; do sleep 5; done
 kubectl wait clusterissuer "$ISSUER" --for=condition=Ready --timeout=60s
 openssl x509 -in "$CA_DIR/issuing-ca.crt" -noout -subject -issuer -enddate
 echo "ClusterIssuer $ISSUER is ready."
