@@ -1,10 +1,17 @@
+{{- $ns := include "argocd-task.expectedNamespace" . -}}
+{{ .Values.naming.project }} / {{ .Values.naming.service }} / site {{ .Values.naming.site }} / env {{ .Values.naming.env }}
+
 Your page is served over HTTPS (TLS passthrough to nginx, certificate from ArgoCD Local CA):
-{{- range .Values.hosts }}
+{{- range splitList " " (include "argocd-task.hosts" .) }}
   https://{{ . }}/
 {{- end }}
 
 In-cluster clients: https://{{ include "argocd-task.fullname" . }}.{{ .Release.Namespace }}.svc/
 (verify with ConfigMap {{ include "argocd-task.fullname" . }}-ca)
+{{- if ne .Release.Namespace $ns }}
+
+WARNING: deployed to namespace "{{ .Release.Namespace }}", but the naming convention expects "{{ $ns }}"
+{{- end }}
 
 TLS Secret required in this namespace: {{ include "argocd-task.tlsSecretName" . }}
-(create or rotate it with scripts/issue-tls-cert.sh {{ .Release.Namespace }})
+(create or rotate it with: scripts/issue-tls-cert.sh --project {{ .Values.naming.project }} --service {{ .Values.naming.service }} --env {{ .Values.naming.env }} --site {{ .Values.naming.site }})

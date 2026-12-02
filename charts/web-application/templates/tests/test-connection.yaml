@@ -28,7 +28,7 @@ spec:
           set -e;
           curl -fsS --cacert /etc/ca/ca.crt -o /dev/null
           https://{{ include "argocd-task.fullname" . }}.{{ .Release.Namespace }}.svc:{{ .Values.service.port }}/ &&
-          {{- range .Values.hosts }}
+          {{- range splitList " " (include "argocd-task.hosts" .) }}
           curl -fsS --cacert /etc/ca/ca.crt -o /dev/null
           --connect-to {{ . }}:{{ $.Values.service.port }}:{{ include "argocd-task.fullname" $ }}:{{ $.Values.service.port }}
           https://{{ . }}:{{ $.Values.service.port }}/ &&

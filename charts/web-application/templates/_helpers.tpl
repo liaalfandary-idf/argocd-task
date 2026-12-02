@@ -6,21 +6,12 @@ Expand the name of the chart.
 {{- end }}
 
 {{/*
-Create a default fully qualified app name.
-We truncate at 63 chars because some Kubernetes name fields are limited to this (by the DNS naming spec).
-If release name contains chart name it will be used as a full name.
+Name of every resource: fullnameOverride, or naming.service ("nginx"). The namespace already
+carries project, site and env, so the short service name is unique inside it.
+Truncated at 63 chars because some Kubernetes name fields are limited to this (DNS naming spec).
 */}}
 {{- define "argocd-task.fullname" -}}
-{{- if .Values.fullnameOverride }}
-{{- .Values.fullnameOverride | trunc 63 | trimSuffix "-" }}
-{{- else }}
-{{- $name := default .Chart.Name .Values.nameOverride }}
-{{- if contains $name .Release.Name }}
-{{- .Release.Name | trunc 63 | trimSuffix "-" }}
-{{- else }}
-{{- printf "%s-%s" .Release.Name $name | trunc 63 | trimSuffix "-" }}
-{{- end }}
-{{- end }}
+{{- .Values.fullnameOverride | default .Values.naming.service | trunc 63 | trimSuffix "-" }}
 {{- end }}
 
 {{/*

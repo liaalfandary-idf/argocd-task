@@ -10,6 +10,7 @@
   <body>
     <main class="page">
       <header class="hero">
+        <p class="eyebrow">{{ .Values.naming.site | html }} · {{ .Values.naming.env | html }}</p>
         <h1>{{ .Values.page.title | html }}</h1>
       </header>
 

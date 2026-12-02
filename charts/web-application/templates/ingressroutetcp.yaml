@@ -10,7 +10,7 @@ spec:
     - {{ .Values.ingressRouteTCP.entryPoint }}
   routes:
     {{- $sni := list }}
-    {{- range .Values.hosts }}
+    {{- range splitList " " (include "argocd-task.hosts" .) }}
     {{- $sni = append $sni (printf "HostSNI(`%s`)" .) }}
     {{- end }}
     - match: {{ join " || " $sni }}

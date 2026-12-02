@@ -20,7 +20,7 @@ certificate signed by the local **ArgoCD Local CA**.
   - [Testing](#testing)
   - [Argo CD and argocd-platform](#argo-cd-and-argocd-platform)
   - [Deploying the charts with Helm](#deploying-the-charts-with-helm)
-- [Part 2: deploy a new namespace with Argo CD](#part-2-deploy-a-new-namespace-with-argo-cd)
+- [Part 2: deploy with an ApplicationSet](#part-2-deploy-with-an-applicationset)
 
 ---
 
@@ -60,8 +60,8 @@ Argo CD's own Helm chart and the `Application` manifests are in [argocd-platform
 |---|---|
 | `charts/` | One directory per application Helm chart |
 | `charts/web-application/Chart.yaml` | Chart metadata (created by `helm create`) |
-| `charts/web-application/values.yaml` | All settings; the only place hostnames are written |
-| `charts/web-application/files/index.html.tpl` | Page template (title, one card per subject) |
+| `charts/web-application/values.yaml` | All settings; `naming` builds the namespace, hostname and resource names |
+| `charts/web-application/files/index.html.tpl` | Page template (site and env label, title, one card per subject) |
 | `charts/web-application/files/styles.css.tpl` | Stylesheet template (accent colours generated from `colors`) |
 | `charts/web-application/files/ca.crt` | **Public** certificate of ArgoCD Local CA (no private key) |
 | `charts/web-application/templates/` | Kubernetes manifests, see [Templates](#templates) |
@@ -75,8 +75,9 @@ The important settings, grouped by purpose:
 | Setting | Value | Why |
 |---|---|---|
 | `image` | `nginx:1.31.7-alpine` | Official image, pinned to an exact version (the `helm create` default would have been nginx 1.16.0 from 2019) |
-| `fullnameOverride` | `lia-temp-page` | Fixed resource names. The Service name is part of the certificate, so it must not depend on the release name |
-| `hosts` | `[lia-temp-page.localhost]` | Public hostnames. **The only place a hostname is written**; everything else is derived from this list |
+| `naming` | `project: lia-temp-page`, `service: nginx`, `site: infra1`, `env: np` | The naming convention (see [Part 2](#the-naming-convention)). The ApplicationSet sets these per Application; the hostname and resource names are built from them. Each must be a lowercase DNS label, otherwise rendering fails |
+| `fullnameOverride` | `""` (= `naming.service`) | Resource names. Each Application has its own namespace, so the short `nginx` is unique. The Service name is part of the certificate |
+| `extraHosts` | `[]` | Hostnames added to the one built from `naming` |
 | `containerPort` / `service.port` | `443` / `443` | Standard HTTPS port inside the pod and on the Service |
 | `podSecurityContext` | UID/GID 101, `runAsNonRoot`, seccomp `RuntimeDefault`, sysctl `net.ipv4.ip_unprivileged_port_start=0` | Runs as the image's `nginx` user; the sysctl lets that non-root user bind port 443 |
 | `securityContext` | `readOnlyRootFilesystem`, `allowPrivilegeEscalation: false`, `capabilities.drop: [ALL]` | Container hardening |
@@ -95,18 +96,18 @@ The important settings, grouped by purpose:
 | Template | Creates | Notes |
 |---|---|---|
 | `_helpers.tpl` | name and label helpers | From `helm create` |
-| `_tls.tpl` | `argocd-task.tlsSecretName`, `argocd-task.hosts`, `argocd-task.dnsNames` | `dnsNames` = every host + `<svc>`, `<svc>.<ns>`, `<svc>.<ns>.svc`, `<svc>.<ns>.svc.cluster.local`. Fails rendering if `hosts` is empty |
+| `_tls.tpl` | `argocd-task.naming`, `argocd-task.host`, `argocd-task.hosts`, `argocd-task.expectedNamespace`, `argocd-task.tlsSecretName`, `argocd-task.dnsNames` | `naming` validates the four naming values. `host` = `{project}.{env}.{service}.{site}.localhost` (no env for `prod`); `hosts` adds `extraHosts`. `dnsNames` = every host + `<svc>`, `<svc>.<ns>`, `<svc>.<ns>.svc`, `<svc>.<ns>.svc.cluster.local` |
 | `deployment.yaml` | Deployment | Mounts the page, nginx config and TLS Secret read-only (key file mode `0440`). The only writable paths are two `emptyDir` volumes, `/var/cache/nginx` and `/run`. Checksum annotations restart the pod when the page or config changes |
 | `service.yaml` | Service (ClusterIP) | Port 443 → container port `https` |
-| `ingressroutetcp.yaml` | Traefik `IngressRouteTCP` | ``HostSNI(`a`) \|\| HostSNI(`b`)…`` built from `hosts`, `tls.passthrough: true`. See [The ingress route](#the-ingress-route) |
-| `nginx-config.yaml` | ConfigMap `<fullname>-nginx` | `default.conf`: a catch-all server (answers `/healthz` for probes, `421` for anything else) and the main server for `dnsNames` |
+| `ingressroutetcp.yaml` | Traefik `IngressRouteTCP` | ``HostSNI(`a`) \|\| HostSNI(`b`)…`` built from the hostnames, `tls.passthrough: true`. See [The ingress route](#the-ingress-route) |
+| `nginx-config.yaml` | ConfigMap `<fullname>-config` | `default.conf`: a catch-all server (answers `/healthz` for probes, `421` for anything else) and the main server for `dnsNames` |
 | `configmap.yaml` | ConfigMap `<fullname>-html` | `index.html` and `styles.css`, rendered with `tpl` from `files/` |
 | `ca-configmap.yaml` | ConfigMap `<fullname>-ca` | The public CA certificate, for clients in the namespace |
 | `networkpolicy.yaml` | NetworkPolicy | Ingress from Traefik (and the test client) on port `https`; egress only back to those same peers |
 | `serviceaccount.yaml` | ServiceAccount | From `helm create`, with `automountServiceAccountToken: false` |
 | `hpa.yaml` | HorizontalPodAutoscaler | From `helm create`; disabled (`autoscaling.enabled: false`) |
 | `tests/test-connection.yaml` | `helm test` pod | curl with full certificate verification against the CA, by Service DNS name and by every host. Has its own labels so the app's NetworkPolicy doesn't select it |
-| `NOTES.txt` | text printed after install | URLs and the required Secret name |
+| `NOTES.txt` | text printed after install | URLs, the required Secret name, and a warning if the namespace doesn't match the naming convention |
 
 The `ingress.yaml` template from `helm create` was removed because a standard Ingress cannot do
 TLS passthrough.
@@ -144,8 +145,9 @@ The same CA signs the Argo CD certificates (`argocd-server`, `argocd-repo-server
 
 The script does the following, in order:
 
-1. **Renders the chart** (`helm template`, with the same `-f` values files as the deployment)
-   and reads the Service name, the Secret name and nginx's `server_name` list from it. The
+1. **Renders the chart for each site** (`helm template` with the same `naming` values the
+   ApplicationSet passes, in namespace `{project}-{service}-{site}-{env}`) and reads the Service
+   name, the Secret name and nginx's `server_name` list from it. The
    certificate's names are taken from the chart itself, so they always match what nginx answers to.
 2. **Creates a key and a signing request:** an ECDSA P-256 key and a CSR with `CN=<fullname>`.
 3. **Signs it with the CA** (`~/argocd-tls/ca.key`) with these extensions:
@@ -160,7 +162,11 @@ The script does the following, in order:
    `tls.key` and `ca.crt`.
 
 ```bash
-scripts/issue-tls-cert.sh <namespace> [-f values-file]...
+scripts/issue-tls-cert.sh [--project p] [--service s] [--env e] [--site s]... [-f values-file]...
+# defaults: project/service/env from values.yaml `naming`, sites infra1 and infra2
+scripts/issue-tls-cert.sh                                  # lia-temp-page / np, both sites
+scripts/issue-tls-cert.sh --project shop --env prod        # shop / prod, both sites
+scripts/issue-tls-cert.sh --env np --site infra2           # one site
 ```
 
 Local copies made before the script was changed to per-namespace folders are at
@@ -184,11 +190,12 @@ ConfigMap as its default target, and Argo CD keeps trusted certificates in
 #### Rotating the server certificate
 
 ```bash
-scripts/issue-tls-cert.sh <namespace> -f <the same values files>
+scripts/issue-tls-cert.sh --project <p> --env <e> [--site <s>]
+kubectl -n <namespace> rollout restart deployment/nginx
 ```
 
-Then change `tls.rotation` (e.g. to `"2"`) in the namespace's values file and push, so the pod
-restarts and loads the new certificate.
+The restart makes nginx load the new certificate. Argo CD doesn't undo it, because the restart
+annotation isn't part of the manifests it applies.
 
 ### The ingress route
 
@@ -201,9 +208,9 @@ kind: IngressRouteTCP
 spec:
   entryPoints: [websecure]
   routes:
-    - match: HostSNI(`lia-temp-page.localhost`)   # generated from values `hosts`
+    - match: HostSNI(`lia-temp-page.np.nginx.infra1.localhost`)   # generated from `naming`
       services:
-        - name: lia-temp-page
+        - name: nginx
           port: 443
   tls:
     passthrough: true
@@ -249,7 +256,7 @@ spec:
 ### Testing
 
 ```bash
-scripts/verify-app.sh [namespace]
+scripts/verify-app.sh [namespace] [name]      # defaults: lia-temp-page-nginx-infra1-np nginx
 ```
 
 It runs 55 checks in six groups: resources, certificates, HTTPS through Traefik (per host), HTTP
@@ -261,7 +268,7 @@ deployed by Helm or by Argo CD. It exits non-zero if any check fails.
 
 Argo CD is installed from [argocd-platform](https://github.com/liaalfandary-idf/argocd-platform): a Helm chart (release `argocd` in namespace `argocd`)
 that wraps the official `argo-cd` chart (version 10.20.0, Argo CD v3.6.3) and adds local templates
-for kind and Traefik. That repository also holds the `Application` manifests
+for kind and Traefik. That repository also holds the `Application` and `ApplicationSet` manifests
 (`argocd/applications/*.yaml`), which its Helm release creates, and `issue-argocd-certs.sh`. See its
 README for the chart's files and how to upgrade it.
 
@@ -275,28 +282,46 @@ the repo root (Argo CD itself is installed from [argocd-platform](https://github
 
 ```bash
 # the application (the TLS Secret must exist, see "Certificates")
-scripts/issue-tls-cert.sh lia-temp-page
-helm upgrade --install lia-temp-page charts/web-application -n lia-temp-page
-scripts/verify-app.sh lia-temp-page
+scripts/issue-tls-cert.sh --site infra1
+helm upgrade --install lia-temp-page-nginx-infra1-np charts/web-application \
+  -n lia-temp-page-nginx-infra1-np --set naming.site=infra1
+scripts/verify-app.sh lia-temp-page-nginx-infra1-np
 ```
 
-A namespace should be managed either by Helm or by Argo CD, never by both. See
-[Moving an existing Helm-installed namespace to Argo CD](#moving-an-existing-helm-installed-namespace-to-argo-cd).
+A namespace should be managed either by Helm or by Argo CD, never by both.
 
 ---
 
-## Part 2: deploy a new namespace with Argo CD
 
-The example deploys a second instance into **`lia-temp-page-2`** at
-**`https://lia-temp-page-2.localhost`**. Replace those two names with your own.
+## Part 2: deploy with an ApplicationSet
 
-What stays the same and what changes:
+One `ApplicationSet` generates an Argo CD `Application` for every combination of **project**,
+**env** and **site**. A new project or env is one more entry in the ApplicationSet. The chart
+doesn't change.
 
-| | |
-|---|---|
-| Same | Everything in the chart: image, security, page, nginx config, NetworkPolicy, CA, resource names (`lia-temp-page`) |
-| **Must differ** | **The hostname.** Two routes for the same host would clash in Traefik |
-| **Must be new** | **The certificate.** Its names include the namespace, and a Secret is only usable in its own namespace |
+### The naming convention
+
+| Parameter | Default | Usually |
+|---|---|---|
+| `project` | `lia-temp-page` | **new for each new application** |
+| `env` | `np` | **new for each new application** (`prod` is special, see below) |
+| `service` | `nginx` | stays the same |
+| `site` | `infra1`, `infra2` (one Application each) | stays the same |
+
+| Item | Pattern | Example (`lia-temp-page`, `nginx`, `infra1`, `np`) |
+|---|---|---|
+| Namespace (and Application name) | `{project}-{service}-{site}-{env}` | `lia-temp-page-nginx-infra1-np` |
+| Hostname | `{project}.{env}.{service}.{site}.localhost` | `lia-temp-page.np.nginx.infra1.localhost` |
+| Hostname when `env` is `prod` | `{project}.{service}.{site}.localhost` | `lia-temp-page.nginx.infra1.localhost` |
+| Resource names in the namespace | `{service}` | `nginx`, `nginx-tls`, `nginx-config`... |
+
+The chart builds the hostname and resource names itself from its `naming` values. The
+ApplicationSet only has to:
+
+1. pass `naming.project`, `naming.service`, `naming.site` and `naming.env` to the chart, and
+2. deploy into the namespace `{project}-{service}-{site}-{env}`.
+
+If the namespace doesn't follow the pattern, the chart still renders, and `NOTES.txt` warns.
 
 ### Step 1: one-time workstation setup (skip if already done)
 
@@ -304,175 +329,110 @@ What stays the same and what changes:
    ```bash
    sudo trust anchor --store ~/argocd-tls/ca.crt
    ```
-   Without sudo, you can instead add `--server-crt ~/argocd-tls/ca.crt` to every `argocd`
-   command, or set it once in `~/.bashrc`:
-   ```bash
-   export ARGOCD_OPTS="--server-crt $HOME/argocd-tls/ca.crt"
-   ```
-   Never use `--insecure`: it disables certificate checks, so your login and the deploy key could
-   be sent to a fake server.
+   Without sudo, add `--server-crt ~/argocd-tls/ca.crt` to every `argocd` command, or set it once
+   in `~/.bashrc`: `export ARGOCD_OPTS="--server-crt $HOME/argocd-tls/ca.crt"`. Never use
+   `--insecure`: it disables certificate checks.
+2. **Log in:** `argocd login argocd.localhost --grpc-web`
+3. **Give Argo CD read-only access to this repo** with a deploy key (repo → Settings → Deploy keys,
+   "Allow write access" unticked), then
+   `argocd repo add git@github.com:liaalfandary-idf/argocd-task.git --ssh-private-key-path ~/argocd-tls/argocd-task-deploy`.
+   `argocd repo list` must show "Successful".
 
-2. **Log in:**
-   ```bash
-   argocd login argocd.localhost --grpc-web
-   ```
+### Step 2: issue the certificates
 
-3. **Give Argo CD read-only access to the private repo** with a deploy key:
-   ```bash
-   ssh-keygen -t ed25519 -N "" -C argocd-argocd-task -f ~/argocd-tls/argocd-task-deploy
-   ```
-   Add `~/argocd-tls/argocd-task-deploy.pub` in GitHub (repo → Settings → Deploy keys), with
-   **"Allow write access" unticked**. Then register it and check the connection:
-   ```bash
-   argocd repo add git@github.com:liaalfandary-idf/argocd-task.git \
-     --ssh-private-key-path ~/argocd-tls/argocd-task-deploy
-   argocd repo list        # STATUS must be "Successful"
-   ```
-   The private key file stays in `~/argocd-tls` and never goes into Git.
-
-### Step 2: create the namespace's values file
-
-`charts/web-application/values-lia-temp-page-2.yaml`: only what differs from `values.yaml`:
-
-```yaml
-hosts:
-  - lia-temp-page-2.localhost
-```
-
-You can also override page content here (`page.title`, `subjects`, `colors`).
-
-### Step 3: create the Argo CD Application manifest
-
-In **argocd-platform**, `argocd/applications/lia-temp-page-2.yaml`:
-
-```yaml
-apiVersion: argoproj.io/v1alpha1
-kind: Application
-metadata:
-  name: lia-temp-page-2
-  namespace: argocd
-  finalizers:
-    - resources-finalizer.argocd.argoproj.io   # deleting the app deletes its resources
-spec:
-  project: default
-  source:
-    repoURL: git@github.com:liaalfandary-idf/argocd-task.git
-    targetRevision: main
-    path: charts/web-application
-    helm:
-      releaseName: lia-temp-page
-      valueFiles:              # relative to `path`; later files override earlier ones
-        - values.yaml
-        - values-lia-temp-page-2.yaml
-  destination:
-    server: https://kubernetes.default.svc
-    namespace: lia-temp-page-2
-  syncPolicy:
-    automated:
-      prune: true              # delete resources removed from Git
-      selfHeal: true           # undo manual changes in the cluster
-    syncOptions:
-      - CreateNamespace=true
-    managedNamespaceMetadata:  # keeps the Pod Security labels managed from Git
-      labels:
-        pod-security.kubernetes.io/enforce: restricted
-        pod-security.kubernetes.io/warn: restricted
-        pod-security.kubernetes.io/audit: restricted
-```
-
-### Step 4: commit and push to the branch Argo CD tracks
-
-The two files are in two repositories, so commit each one in its own:
+Each site's namespace needs its TLS Secret before the pod can start. Use the same values the
+ApplicationSet will use:
 
 ```bash
-# in argocd-task
-git add charts/web-application/values-lia-temp-page-2.yaml
-git commit -m "Add lia-temp-page-2 values"
-git push origin main
+scripts/issue-tls-cert.sh --project lia-temp-page --env np     # both sites (infra1, infra2)
+```
 
+It creates both namespaces (Pod Security `restricted`) and a Secret `nginx-tls` in each, and prints
+the certificate's names. Repeat it for every project/env you add.
+
+### Step 3: write the ApplicationSet (exercise)
+
+Write it in **argocd-platform** as `argocd/applications/web-application.yaml`. Its Helm release
+creates everything in that folder in the `argocd` namespace, so Helm manages the ApplicationSet.
+
+**Requirements**
+
+1. **Input:** a list of project/env pairs. To start, use one pair: `lia-temp-page` / `np`.
+2. **Defaults per pair:** `service` is `nginx` and the sites are `infra1` and `infra2`. Any pair
+   can override either one.
+3. **Output:** one Application per (project, env, site). The default pair gives two Applications.
+4. **Application name** = **destination namespace** = `{project}-{service}-{site}-{env}`.
+5. **Source:** this repo (`git@github.com:liaalfandary-idf/argocd-task.git`), path
+   `charts/web-application`, with the four `naming.*` values passed to the chart.
+6. **Sync:** the same as the old `lia-temp-page` Application: automated with `prune` and `selfHeal`,
+   `CreateNamespace=true`, and `managedNamespaceMetadata` with the three Pod Security `restricted`
+   labels. Keep the `resources-finalizer.argocd.argoproj.io` finalizer on the generated Applications.
+
+**Hints** (Argo CD docs, "Generators"):
+
+- A **matrix** generator combines two generators: every pair × every site.
+- In the second generator of a matrix you can use the first one's parameters. A **list**
+  generator's `elementsYaml` can build the site list from a pair's own `sites` field, or from the
+  default list when the field is missing.
+- `goTemplate: true` gives you Sprig functions, such as `default`, for optional fields.
+- Pass values to the chart with `spec.template.spec.source.helm.valuesObject` (or `parameters`).
+- See exactly what it will generate before you apply it:
+  `argocd appset generate argocd/applications/web-application.yaml`
+
+**Check yourself:** with the default pair, you should get exactly these two Applications:
+
+| Application / namespace | Hostname |
+|---|---|
+| `lia-temp-page-nginx-infra1-np` | `https://lia-temp-page.np.nginx.infra1.localhost` |
+| `lia-temp-page-nginx-infra2-np` | `https://lia-temp-page.np.nginx.infra2.localhost` |
+
+Then add a `prod` pair, generate again, and check that its hostnames have no env.
+
+### Step 4: apply it
+
+```bash
 # in argocd-platform
-git add argocd/applications/lia-temp-page-2.yaml
-git commit -m "Add lia-temp-page-2 Application"
-git push origin main
-```
-
-Argo CD reads the chart and values files from `targetRevision` (`main`) of argocd-task, so they
-must be pushed there before you sync.
-
-### Step 5: issue the certificate and create the namespace and TLS Secret
-
-Pass the **same values file** the Application uses, so the certificate covers the new hostname:
-
-```bash
-scripts/issue-tls-cert.sh lia-temp-page-2 -f charts/web-application/values-lia-temp-page-2.yaml
-```
-
-Expected output ends with:
-
-```
-X509v3 Subject Alternative Name:
-    DNS:lia-temp-page-2.localhost, DNS:lia-temp-page, DNS:lia-temp-page.lia-temp-page-2, DNS:lia-temp-page.lia-temp-page-2.svc, DNS:lia-temp-page.lia-temp-page-2.svc.cluster.local
-Secret lia-temp-page-2/lia-temp-page-tls is ready.
-```
-
-This step comes before the sync, so the pod finds its Secret straight away. If you sync first, the
-pod waits in `ContainerCreating` and starts on its own once the Secret exists.
-
-### Step 6: create the Application
-
-The Application is part of the Argo CD Helm release, so create it with a Helm upgrade from
-**argocd-platform** (not with `kubectl apply`: Helm would then refuse to take over an object it
-didn't create):
-
-```bash
-helm dependency build argocd
+git add argocd/applications/web-application.yaml
+git commit -m "Add web-application ApplicationSet" && git push origin main
 helm upgrade argocd argocd -n argocd
 ```
 
-From now on, Argo CD deploys whatever is in Git.
-
-### Step 7: watch it sync
+### Step 5: watch and verify
 
 ```bash
-argocd app get lia-temp-page-2
-argocd app wait lia-temp-page-2 --health --sync --timeout 300
+kubectl -n argocd get applicationsets,applications
+argocd app wait lia-temp-page-nginx-infra1-np lia-temp-page-nginx-infra2-np --health --sync --timeout 300
+
+scripts/verify-app.sh lia-temp-page-nginx-infra1-np
+scripts/verify-app.sh lia-temp-page-nginx-infra2-np
 ```
 
-You can also watch at https://argocd.localhost. Expect **Synced** and **Healthy**.
+Expect `Result: 55 passed, 0 failed` for each. Then open both hostnames. The label above the title
+shows which site served the page. Every `*.localhost` name resolves to your machine, and your
+browsers already trust the CA.
 
-### Step 8: verify
+### Moving from the single `lia-temp-page` Application
 
-```bash
-scripts/verify-app.sh lia-temp-page-2
-```
+The old Application tracks `main` and deploys to namespace `lia-temp-page`. Once this chart is on
+`main`, it would render the new names into that old namespace, which has no `nginx-tls` Secret. So
+switch over in this order:
 
-Expect `Result: 55 passed, 0 failed`. Then open https://lia-temp-page-2.localhost. Every
-`*.localhost` name already resolves to your machine, and your browsers already trust the CA, so no
-DNS or certificate setup is needed.
-
-### Moving an existing Helm-installed namespace to Argo CD
-
-For a namespace that was deployed with `helm install` (like `lia-temp-page`), do steps 3–4 and
-6–8 with that namespace's values, and **first** remove the Helm release so that only Argo CD
-manages the resources:
-
-```bash
-helm uninstall lia-temp-page -n lia-temp-page
-```
-
-This keeps the namespace and the TLS Secret, because Helm didn't create them. The page is down for
-a few seconds until Argo CD syncs. Skip step 5 if the certificate already covers the namespace's
-hostnames.
+1. Do steps 2–5 with `targetRevision` set to the branch that has the new chart. Both versions run
+   side by side, because their hostnames differ.
+2. Merge the branch into `main`, and set the ApplicationSet's `targetRevision` to `main`.
+3. In argocd-platform, delete `argocd/applications/lia-temp-page.yaml`, push, and
+   `helm upgrade argocd argocd -n argocd`. The finalizer deletes the old resources.
+4. `kubectl delete namespace lia-temp-page` (it still holds the old TLS Secret).
 
 ### Day-to-day operation
 
 | Task | How |
 |---|---|
-| Change the page or settings | Edit the values file, commit, push. Argo CD syncs within about 2 minutes. Don't use `helm upgrade` any more: `selfHeal` reverts it |
-| Add a hostname | Add it to the namespace's values file, re-run step 5, set a new `tls.rotation`, push |
-| Rotate the certificate | Re-run step 5, set a new `tls.rotation`, push |
+| New application (project/env) | `scripts/issue-tls-cert.sh --project <p> --env <e>`, then add the pair to the ApplicationSet, push, `helm upgrade` in argocd-platform |
+| Change the page or settings | Edit `values.yaml` (all instances) or the ApplicationSet's values (one pair), commit, push. Don't use `helm upgrade` on the app namespaces: `selfHeal` reverts it |
+| Rotate a certificate | `scripts/issue-tls-cert.sh --project <p> --env <e>`, then `kubectl -n <ns> rollout restart deployment/nginx` |
 | Check health | `scripts/verify-app.sh <namespace>` |
-| Remove an instance | Delete its file from argocd-platform's `argocd/applications/`, push, and `helm upgrade` there. The finalizer deletes its resources. Then delete the namespace if you no longer need the Secret |
+| Remove an application | Remove its pair from the ApplicationSet. The ApplicationSet deletes the generated Applications, and their finalizer deletes the resources. Then delete the namespaces if you no longer need the Secrets |
 
 Notes:
 

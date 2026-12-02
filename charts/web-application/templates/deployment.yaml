@@ -77,7 +77,7 @@ spec:
             name: {{ include "argocd-task.fullname" . }}-html
         - name: nginx-conf
           configMap:
-            name: {{ include "argocd-task.fullname" . }}-nginx
+            name: {{ include "argocd-task.fullname" . }}-config
         - name: tls
           secret:
             secretName: {{ include "argocd-task.tlsSecretName" . }}

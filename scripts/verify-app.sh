@@ -6,8 +6,8 @@
 # Usage: scripts/verify-app.sh [namespace] [name] [ca-cert]
 set -u
 
-NS="${1:-lia-temp-page}"
-NAME="${2:-lia-temp-page}"                    # chart fullname = Service / Deployment name
+NS="${1:-lia-temp-page-nginx-infra1-np}"
+NAME="${2:-nginx}"                            # chart fullname (naming.service) = Service / Deployment name
 CA="${3:-$HOME/argocd-tls/ca.crt}"
 CURL_IMAGE="curlimages/curl:8.17.0"
 
@@ -46,7 +46,7 @@ section "1. Kubernetes resources in namespace $NS"
 check "Namespace enforces Pod Security 'restricted'" \
   test "$(kubectl get ns "$NS" -o jsonpath='{.metadata.labels.pod-security\.kubernetes\.io/enforce}')" = restricted
 check "Deployment $NAME is fully available" kubectl rollout status deploy/"$NAME" -n "$NS" --timeout=60s
-for r in service/"$NAME" configmap/"$NAME"-html configmap/"$NAME"-nginx configmap/"$NAME"-ca \
+for r in service/"$NAME" configmap/"$NAME"-html configmap/"$NAME"-config configmap/"$NAME"-ca \
          secret/"$NAME"-tls networkpolicy/"$NAME" ingressroutetcp.traefik.io/"$NAME"; do
   check "$r exists" kubectl get "$r" -n "$NS"
 done
