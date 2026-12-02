@@ -21,12 +21,18 @@ fullnameOverride: ""
 #                                        ({project}.{service}.{site}.localhost when env is "prod")
 #   resource names:                      {service}  (each Application has its own namespace)
 # Each value must be a lowercase DNS label (a-z, 0-9, "-").
-# After changing any of them, issue the certificate again: scripts/issue-tls-cert.sh
 naming:
   project: lia-temp-page
   service: nginx
   site: infra1
   env: np
+
+# The site that answers on the site-less hostname {project}.{env}.{service}.localhost
+# ({project}.{service}.localhost when env is "prod"). Every site has that hostname in its
+# certificate and nginx server_name, but only the active site's IngressRouteTCP routes it,
+# so switching sites only moves the Traefik route. The ApplicationSet passes the same value
+# to every site; switch it with scripts/set-active-site.sh.
+activeSite: infra1
 
 serviceAccount:
   create: true
@@ -67,8 +73,8 @@ service:
   type: ClusterIP
   port: 443
 
-# Additional public hostnames, on top of the one built from `naming`. Traefik HostSNI,
-# nginx server_name, certificate SANs (scripts/issue-tls-cert.sh) and helm test use them all.
+# Additional public hostnames of this site, on top of the one built from `naming`. Traefik
+# HostSNI, nginx server_name, certificate SANs and helm test use them all.
 extraHosts: []
 
 tls:

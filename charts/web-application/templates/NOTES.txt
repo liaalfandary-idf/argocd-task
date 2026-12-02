@@ -5,6 +5,13 @@ Your page is served over HTTPS (TLS passthrough to nginx, certificate from ArgoC
 {{- range splitList " " (include "argocd-task.hosts" .) }}
   https://{{ . }}/
 {{- end }}
+{{- if eq (include "argocd-task.isActive" .) "true" }}
+  https://{{ include "argocd-task.globalHost" . }}/   (site-less hostname: this site is the ACTIVE one)
+{{- else }}
+
+Site-less hostname https://{{ include "argocd-task.globalHost" . }}/ is routed to the active site ({{ .Values.activeSite }}), not here.
+{{- end }}
+Switch the active site with: scripts/set-active-site.sh apps/{{ .Values.naming.project }}/{{ .Values.naming.env }}.yaml <site>
 
 In-cluster clients: https://{{ include "argocd-task.fullname" . }}.{{ .Release.Namespace }}.svc/
 (verify with ConfigMap {{ include "argocd-task.fullname" . }}-ca)
