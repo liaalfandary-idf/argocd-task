@@ -1,7 +1,8 @@
 # argocd-task: how the charts were built and how to deploy them with Argo CD
 
-This repository holds the Helm charts for the local kind cluster: the Argo CD installation
-(`argocd/`) and the application charts (`charts/`). The application chart
+This repository holds the application Helm charts for the local kind cluster (`charts/`). Argo CD
+itself, and the Application manifests that point Argo CD at this repository, live in a separate
+repository, [argocd-platform](https://github.com/liaalfandary-idf/argocd-platform). The application chart
 `charts/web-application` (Helm chart name `argocd-task`) serves a small static page with nginx
 over HTTPS. Traffic enters the kind cluster through the existing Traefik ingress controller with TLS
 passthrough, the same way `argocd.localhost` is exposed, and nginx terminates TLS with a
@@ -17,7 +18,7 @@ certificate signed by the local **ArgoCD Local CA**.
   - [Security hardening](#security-hardening)
   - [Problems found along the way](#problems-found-along-the-way)
   - [Testing](#testing)
-  - [The Argo CD chart](#the-argo-cd-chart)
+  - [Argo CD and argocd-platform](#argo-cd-and-argocd-platform)
   - [Deploying the charts with Helm](#deploying-the-charts-with-helm)
 - [Part 2: deploy a new namespace with Argo CD](#part-2-deploy-a-new-namespace-with-argo-cd)
 
@@ -49,16 +50,11 @@ Browser ──HTTPS :443──▶ Traefik (namespace traefik, entrypoint "websec
 argocd-task/                      repo root
 ├── charts/                       application Helm charts, one directory each
 │   └── web-application/          the nginx page (Helm chart name "argocd-task")
-├── argocd/                       Helm chart that installs Argo CD
-│   ├── charts/                   downloaded dependency (argo-cd-*.tgz), not in Git
-│   └── applications/             Argo CD Application manifests, one per instance
 ├── scripts/                      issue-tls-cert.sh, verify-app.sh
-├── .gitignore
 └── GUIDE.md
 ```
 
-The root `charts/` folder only holds the application charts. It is unrelated to `argocd/charts/`,
-which is Helm's standard folder for a chart's downloaded dependencies.
+Argo CD's own Helm chart and the `Application` manifests are in [argocd-platform](https://github.com/liaalfandary-idf/argocd-platform).
 
 | Path | Purpose |
 |---|---|
@@ -71,9 +67,6 @@ which is Helm's standard folder for a chart's downloaded dependencies.
 | `charts/web-application/templates/` | Kubernetes manifests, see [Templates](#templates) |
 | `scripts/issue-tls-cert.sh` | Issues or rotates the server certificate and creates the namespace and the TLS Secret |
 | `scripts/verify-app.sh` | 55 end-to-end checks for a deployed instance |
-| `argocd/` | Helm chart that installs Argo CD itself, see [The Argo CD chart](#the-argo-cd-chart) |
-| `argocd/applications/` | Argo CD `Application` manifests, one per deployed instance (excluded from the chart by `.helmignore`) |
-| `.gitignore` | Keeps the downloaded `argocd/charts/*.tgz` dependency out of Git |
 
 ### values.yaml
 
@@ -264,41 +257,23 @@ security behaviour, pod hardening, and the NetworkPolicy with in-cluster TLS ver
 the hostnames and expected page content from the cluster, so it works the same for instances
 deployed by Helm or by Argo CD. It exits non-zero if any check fails.
 
-### The Argo CD chart
+### Argo CD and argocd-platform
 
-`argocd/` installs Argo CD into the `argocd` namespace (Helm release `argocd`). It wraps the
-official `argo-cd` chart (version 10.20.0, Argo CD v3.6.3) and adds local templates:
+Argo CD is installed from [argocd-platform](https://github.com/liaalfandary-idf/argocd-platform): a Helm chart (release `argocd` in namespace `argocd`)
+that wraps the official `argo-cd` chart (version 10.20.0, Argo CD v3.6.3) and adds local templates
+for kind and Traefik. That repository also holds the `Application` manifests
+(`argocd/applications/*.yaml`), which its Helm release creates, and `issue-argocd-certs.sh`. See its
+README for the chart's files and how to upgrade it.
 
-| File | Purpose |
-|---|---|
-| `Chart.yaml` / `Chart.lock` | Depends on `argo-cd` 10.20.0 from `https://argoproj.github.io/argo-helm` |
-| `values.yaml` → `argo-cd:` | Values for the official chart: domain `argocd.localhost`, NetworkPolicies on, strict TLS between components, metrics, the dex and redis images. Built-in certificate Secrets are disabled because the TLS Secrets come from `~/argocd-tls` |
-| `values.yaml` → `local:` | Values for the local templates below |
-| `templates/ingressroutetcp.yaml` | `IngressRouteTCP` for `argocd.localhost` on `websecure` with TLS passthrough to `argocd-server` (the pattern this repo's app chart copies) |
-| `templates/allow-dns-replies.yaml` | Lets CoreDNS replies into the Argo CD pods (kindnet filters reply packets) |
-| `templates/reply-traffic-policies.yaml` | Lets replies back into pods whose ingress is restricted, between Argo CD components and from outside the pod network |
-
-The Argo CD TLS certificates (`argocd-server`, `argocd-repo-server`, `argocd-dex-server`) are
-signed by the same ArgoCD Local CA and created as Secrets outside the chart, so the chart holds no
-keys.
-
-Deploy or upgrade it with:
-
-```bash
-helm dependency build argocd     # downloads argo-cd-10.20.0.tgz from Chart.lock (not kept in Git)
-helm upgrade --install argocd argocd -n argocd
-```
+Argo CD reads only this repository (`argocd-task`), through its deploy key. It never reads
+`argocd-platform`: that repository is applied with `helm upgrade` from your workstation.
 
 ### Deploying the charts with Helm
 
-Without Argo CD (for example, for a quick test), both charts deploy with plain Helm from the repo
-root:
+Without Argo CD (for example, for a quick test), the application chart deploys with plain Helm from
+the repo root (Argo CD itself is installed from [argocd-platform](https://github.com/liaalfandary-idf/argocd-platform)):
 
 ```bash
-# Argo CD
-helm dependency build argocd
-helm upgrade --install argocd argocd -n argocd
-
 # the application (the TLS Secret must exist, see "Certificates")
 scripts/issue-tls-cert.sh lia-temp-page
 helm upgrade --install lia-temp-page charts/web-application -n lia-temp-page
@@ -368,7 +343,7 @@ You can also override page content here (`page.title`, `subjects`, `colors`).
 
 ### Step 3: create the Argo CD Application manifest
 
-`argocd/applications/lia-temp-page-2.yaml`:
+In **argocd-platform**, `argocd/applications/lia-temp-page-2.yaml`:
 
 ```yaml
 apiVersion: argoproj.io/v1alpha1
@@ -407,14 +382,22 @@ spec:
 
 ### Step 4: commit and push to the branch Argo CD tracks
 
+The two files are in two repositories, so commit each one in its own:
+
 ```bash
-git add charts/web-application/values-lia-temp-page-2.yaml argocd/applications/lia-temp-page-2.yaml
-git commit -m "Add lia-temp-page-2 instance"
+# in argocd-task
+git add charts/web-application/values-lia-temp-page-2.yaml
+git commit -m "Add lia-temp-page-2 values"
+git push origin main
+
+# in argocd-platform
+git add argocd/applications/lia-temp-page-2.yaml
+git commit -m "Add lia-temp-page-2 Application"
 git push origin main
 ```
 
-Argo CD reads the chart and values files from `targetRevision` (`main`), so they must be pushed
-there before you sync.
+Argo CD reads the chart and values files from `targetRevision` (`main`) of argocd-task, so they
+must be pushed there before you sync.
 
 ### Step 5: issue the certificate and create the namespace and TLS Secret
 
@@ -437,11 +420,16 @@ pod waits in `ContainerCreating` and starts on its own once the Secret exists.
 
 ### Step 6: create the Application
 
+The Application is part of the Argo CD Helm release, so create it with a Helm upgrade from
+**argocd-platform** (not with `kubectl apply`: Helm would then refuse to take over an object it
+didn't create):
+
 ```bash
-kubectl apply -f argocd/applications/lia-temp-page-2.yaml
+helm dependency build argocd
+helm upgrade argocd argocd -n argocd
 ```
 
-This is the only manual `kubectl` step. From now on, Argo CD deploys whatever is in Git.
+From now on, Argo CD deploys whatever is in Git.
 
 ### Step 7: watch it sync
 
@@ -484,7 +472,7 @@ hostnames.
 | Add a hostname | Add it to the namespace's values file, re-run step 5, set a new `tls.rotation`, push |
 | Rotate the certificate | Re-run step 5, set a new `tls.rotation`, push |
 | Check health | `scripts/verify-app.sh <namespace>` |
-| Remove an instance | `kubectl delete application <name> -n argocd` deletes its resources (finalizer). Then delete the namespace if you no longer need the Secret |
+| Remove an instance | Delete its file from argocd-platform's `argocd/applications/`, push, and `helm upgrade` there. The finalizer deletes its resources. Then delete the namespace if you no longer need the Secret |
 
 Notes:
 
