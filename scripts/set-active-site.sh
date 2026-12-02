@@ -42,7 +42,8 @@ read -r PROJECT ENVIRONMENT SERVICE OLD SITES < <(python3 - "$FILE" <<'PY'
 import sys, yaml
 d = yaml.safe_load(open(sys.argv[1])) or {}
 sites = d.get("sites") or ["infra1", "infra2"]
-print(d["project"], d["env"], d.get("service", "nginx"), d.get("activeSite", "infra1"), " ".join(sites))
+# no activeSite in the file = the first site (the ApplicationSet uses the same default)
+print(d["project"], d["env"], d.get("service", "nginx"), d.get("activeSite", sites[0]), " ".join(sites))
 PY
 )
 read -r -a SITES <<< "$SITES"
@@ -63,7 +64,9 @@ else
   fi
   DIR="$(dirname "$FILE")" BASE="$(basename "$FILE")"
   git -C "$DIR" add -- "$BASE"
-  git -C "$DIR" commit -q -m "Switch $PROJECT/$ENVIRONMENT active site: $OLD -> $NEW" -- "$BASE"
+  if [ "$OLD" = "$NEW" ]; then MSG="Set $PROJECT/$ENVIRONMENT active site explicitly: $NEW"
+  else MSG="Switch $PROJECT/$ENVIRONMENT active site: $OLD -> $NEW"; fi
+  git -C "$DIR" commit -q -m "$MSG" -- "$BASE"
   echo "Committed on branch $(git -C "$DIR" branch --show-current)."
   if [ "$PUSH" = 1 ]; then
     git -C "$DIR" push -q

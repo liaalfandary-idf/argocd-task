@@ -11,10 +11,12 @@ on:
         required: true
         type: string
       site:
-        description: "Site that should serve the site-less hostname"
+        # Free text, not a dropdown: each app has its own sites (its `sites:` list), and a
+        # dropdown would have to list every site of every app. The script rejects a site
+        # that isn't one of the app's sites.
+        description: "One of the app's sites (its sites: list, default infra1 infra2), e.g. infra2"
         required: true
-        type: choice
-        options: [infra1, infra2]
+        type: string
 
 permissions:
   contents: write                    # the job's GITHUB_TOKEN may push commits, nothing else
@@ -42,6 +44,7 @@ jobs:
           SITE: ${{ inputs.site }}
         run: |
           [[ "$APP" =~ ^[a-z0-9-]+/[a-z0-9-]+$ ]] || { echo "Invalid app: $APP" >&2; exit 1; }
+          [[ "$SITE" =~ ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$ ]] || { echo "Invalid site: $SITE" >&2; exit 1; }
           git config user.name  "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           scripts/set-active-site.sh "apps/$APP.yaml" "$SITE" --no-wait
