@@ -173,6 +173,144 @@ re-run; it creates the intermediate only once.
 scripts/setup-cert-manager.sh
 ```
 
+#### How cert-manager was added, step by step
+
+The first four steps are in the cluster, done once by `scripts/setup-cert-manager.sh`. The rest are
+in the chart and scripts in this repo.
+
+**Step 1: install cert-manager.** The script installs the official chart with Helm:
+
+```bash
+helm repo add jetstack https://charts.jetstack.io
+helm upgrade --install cert-manager jetstack/cert-manager -n cert-manager --create-namespace \
+  --version v1.21.3 --set crds.enabled=true --wait
+```
+
+| Installed | What it does |
+|---|---|
+| Deployment `cert-manager` | The controller. It watches `Certificate` objects and gets them signed |
+| Deployment `cert-manager-webhook` | Validates cert-manager objects when they're created, so a broken `Certificate` is rejected straight away |
+| Deployment `cert-manager-cainjector` | Injects CA bundles into webhooks (used by cert-manager itself) |
+| CRDs | `Certificate`, `CertificateRequest`, `Issuer`, `ClusterIssuer` (plus `Order`/`Challenge` for ACME, unused here) |
+
+The version is pinned (`CERT_MANAGER_VERSION` in the script), and `crds.enabled=true` makes Helm
+install the CRDs together with the controller.
+
+**Step 2: create the intermediate CA, signed by the root.** This is plain `openssl`, the same way
+the server certificates used to be made:
+
+```bash
+openssl ecparam -name prime256v1 -genkey -noout -out issuing-ca.key           # ECDSA P-256 key
+openssl req -new -key issuing-ca.key -subj "/CN=ArgoCD Local Issuing CA" -out issuing-ca.csr
+openssl x509 -req -in issuing-ca.csr -CA ca.crt -CAkey ca.key -CAserial ca.srl \
+  -days 1826 -sha256 -extfile ext.cnf -out issuing-ca.crt                    # signed by the ROOT
+```
+
+The extensions in `ext.cnf` make it a restricted CA:
+
+| Extension | Meaning |
+|---|---|
+| `basicConstraints = critical, CA:TRUE, pathlen:0` | It may sign server certificates, but not another CA |
+| `keyUsage = critical, keyCertSign, cRLSign` | The key is only for signing certificates (and revocation lists) |
+| `subjectKeyIdentifier` / `authorityKeyIdentifier` | Link it to the root, so clients can build the chain |
+
+The script then checks it with `openssl verify -CAfile ca.crt -x509_strict` and saves it as
+`~/argocd-tls/issuing-ca.{crt,key}` (key mode `600`). It only does this if the files don't exist
+yet, so re-running the script never replaces the intermediate. This is the **only** time the root
+key is used.
+
+**Step 3: give the intermediate to cert-manager as a Secret.**
+
+```bash
+kubectl create secret tls argocd-local-issuing-ca -n cert-manager \
+  --cert=issuing-ca.crt --key=issuing-ca.key --dry-run=client -o yaml | kubectl apply -f -
+```
+
+It goes in the `cert-manager` namespace because a `ClusterIssuer` reads its Secret from there.
+`--dry-run … | kubectl apply` creates it, or updates it if it already exists.
+
+**Step 4: create the ClusterIssuer.** This tells cert-manager how to sign:
+
+```yaml
+apiVersion: cert-manager.io/v1
+kind: ClusterIssuer
+metadata:
+  name: argocd-local-ca
+spec:
+  ca:
+    secretName: argocd-local-issuing-ca   # sign with this CA's key
+```
+
+- **`ClusterIssuer`, not `Issuer`:** an `Issuer` works only in its own namespace. A
+  `ClusterIssuer` can be used from every namespace, which is what an ApplicationSet that keeps
+  creating new namespaces needs.
+- **Type `ca`:** signs with a CA key you provide. Other types are ACME (Let's Encrypt, which needs a
+  public domain), Vault, and self-signed.
+- The script waits for `condition=Ready`, which means cert-manager loaded the key and can sign.
+
+**Step 5: add a `Certificate` to the chart** (`templates/certificate.yaml`). This is the request,
+one per deployment:
+
+| Field | Value | Why |
+|---|---|---|
+| `secretName` | `nginx-tls` (`argocd-task.tlsSecretName`) | The Secret cert-manager writes, and the Deployment mounts. Same name as before, so the Deployment didn't change |
+| `commonName` | `nginx` | Same CN as the old certificates |
+| `dnsNames` | the `argocd-task.dnsNames` helper | The same list nginx's `server_name` uses: the public hostname plus the 4 in-cluster Service names. They can't drift apart |
+| `usages` | `digital signature`, `server auth` | Server certificate only, the same as the old ones |
+| `privateKey` | ECDSA 256, `rotationPolicy: Always` | A new key on every renewal |
+| `duration` | `19800h` (825 days) | The same lifetime as the other local certificates. Renewal is at 2/3, after about 550 days |
+| `issuerRef` | `ClusterIssuer argocd-local-ca` | Who signs it (step 4) |
+| annotation `argocd.argoproj.io/sync-wave: "-1"` | | Argo CD applies it **before** everything else and waits until it's Ready |
+
+**Step 6: make it switchable in `values.yaml`** (`tls.certManager`). `enabled: true` is the
+default. `false` drops the `Certificate`, and you go back to creating the Secret with
+`scripts/issue-tls-cert.sh`. `issuerRef` and `duration` can be changed per deployment.
+
+**Step 7: what happens on every Argo CD sync**, with no manual step:
+
+```
+Argo CD sync, wave -1:  Certificate nginx  ─▶ cert-manager creates a CertificateRequest
+                                             ─▶ ClusterIssuer argocd-local-ca signs it (intermediate key)
+                                             ─▶ Secret nginx-tls: tls.crt (server + intermediate), tls.key, ca.crt
+                                             ─▶ Certificate becomes Ready (Argo CD's built-in health check)
+Argo CD sync, wave 0:   Deployment, Service, route... ─▶ the pod mounts nginx-tls and starts
+```
+
+A brand-new namespace gets its certificate within seconds. A Secret that already exists but wasn't
+issued by cert-manager (for example, one from `issue-tls-cert.sh`) is replaced on the first sync.
+The Secret isn't in Git, so Argo CD doesn't show it as out of sync and never prunes it.
+
+**Step 8: adapt `verify-app.sh` to the chain.** `tls.crt` now holds two certificates (server, then
+intermediate). The chain check passes the file as the untrusted intermediates too:
+
+```bash
+openssl verify -CAfile ~/argocd-tls/ca.crt -untrusted tls.crt -x509_strict tls.crt
+```
+
+All the other checks read the first certificate in the file, which is the server's.
+
+**Step 9: update the texts.** `NOTES.txt` now says the Secret is issued by cert-manager (and shows
+how to check the `Certificate`). `issue-tls-cert.sh` says it's only needed with
+`tls.certManager.enabled: false`.
+
+**How it was tested:** a brand-new project (`certtest`, namespace `certtest-nginx-infra1-np`) was
+deployed with **no** Secret and without running `issue-tls-cert.sh`. cert-manager created
+`nginx-tls` within seconds, the pod started, and `verify-app.sh` passed 55 of 55. nginx served the
+chain `nginx ← ArgoCD Local Issuing CA ← ArgoCD Local CA`. The test namespace was then deleted.
+
+**Looking at it in the cluster:**
+
+```bash
+kubectl get clusterissuer argocd-local-ca                      # READY True
+kubectl -n <namespace> get certificate,certificaterequest      # READY True, SECRET nginx-tls
+kubectl -n <namespace> describe certificate nginx              # events: issued, renewal time
+kubectl -n <namespace> get secret nginx-tls -o jsonpath='{.data.tls\.crt}' | base64 -d \
+  | openssl crl2pkcs7 -nocrl -certfile /dev/stdin | openssl pkcs7 -print_certs -noout   # both certificates
+```
+
+If a `Certificate` stays not-Ready, `kubectl -n <namespace> describe certificaterequest` and
+`kubectl -n cert-manager logs deploy/cert-manager` show why.
+
 #### Manual certificates (`scripts/issue-tls-cert.sh`)
 
 Only needed with `tls.certManager.enabled: false`. The script does the following, in order:
