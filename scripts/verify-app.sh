@@ -67,7 +67,8 @@ kubectl get cm "$NAME-ca" -n "$NS" -o jsonpath='{.data.ca\.crt}' > "$WORK/ca-cm.
 check "CA file is 'ArgoCD Local CA'" sh -c "openssl x509 -in '$CA' -noout -subject | grep -q 'CN *= *ArgoCD Local CA'"
 check "ConfigMap $NAME-ca holds the same CA (fingerprint match)" test \
   "$(openssl x509 -in "$WORK/ca-cm.crt" -noout -fingerprint -sha256)" = "$(openssl x509 -in "$CA" -noout -fingerprint -sha256)"
-check "Server cert chains to the CA" openssl verify -CAfile "$CA" -x509_strict "$WORK/tls.crt"
+# tls.crt may hold the chain (server + intermediate CA); the extra certificates are the untrusted path to the root
+check "Server cert chains to the CA" openssl verify -CAfile "$CA" -untrusted "$WORK/tls.crt" -x509_strict "$WORK/tls.crt"
 check "Server cert valid for at least 30 more days" openssl x509 -in "$WORK/tls.crt" -noout -checkend 2592000
 check "Private key matches the certificate" test \
   "$(openssl pkey -in "$WORK/tls.key" -pubout 2>/dev/null)" = "$(openssl x509 -in "$WORK/tls.crt" -noout -pubkey)"

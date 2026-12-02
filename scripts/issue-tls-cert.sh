@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Issue (or rotate) the TLS server certificate of each site of a project/env, signed by
 # "ArgoCD Local CA", and store it as a kubernetes.io/tls Secret in that site's namespace
-# ({project}-{service}-{site}-{env}). Run it BEFORE the ApplicationSet creates the
-# Applications, so each pod finds its Secret straight away.
+# ({project}-{service}-{site}-{env}).
+# Only needed when the chart's cert-manager Certificate is off (tls.certManager.enabled: false);
+# otherwise cert-manager issues the Secret on every sync (see scripts/setup-cert-manager.sh).
 #
 # Usage: scripts/issue-tls-cert.sh [--project p] [--service s] [--env e] [--site s]... [-f values-file]... [--chart dir]
 #   e.g. scripts/issue-tls-cert.sh                                  (defaults: values.yaml naming, sites infra1 infra2)

@@ -36,21 +36,24 @@ Browser ──HTTPS :443──▶ Traefik (namespace traefik, entrypoint "websec
                         Service <fullname> :443  (namespace of the release)
                           ▼
                         nginx pod :443  ── terminates TLS with Secret <fullname>-tls
-                                           (certificate signed by ArgoCD Local CA)
+                                           (issued in the cluster by cert-manager:
+                                            ArgoCD Local CA → Issuing CA → server)
 ```
 
 - Only Traefik may connect to the pod (NetworkPolicy), and nginx cannot open outbound
   connections.
 - The page (`index.html` + `styles.css`) and the nginx config come from ConfigMaps
-  rendered by the chart. The certificate comes from a Secret that is created outside Git.
+  rendered by the chart. The certificate is a cert-manager `Certificate` in the chart; its
+  private key is created in the cluster and never goes into Git.
 
 ### Repository layout
 
 ```
 argocd-task/                      repo root
+├── apps/                         <project>/<env>.yaml per project/env, read by the ApplicationSet's git files generator
 ├── charts/                       application Helm charts, one directory each
 │   └── web-application/          the nginx page (Helm chart name "argocd-task")
-├── scripts/                      issue-tls-cert.sh, verify-app.sh
+├── scripts/                      setup-cert-manager.sh, issue-tls-cert.sh, set-active-site.sh, verify-app.sh
 └── GUIDE.md
 ```
 
@@ -58,15 +61,18 @@ Argo CD's own Helm chart and the `Application` manifests are in [argocd-platform
 
 | Path | Purpose |
 |---|---|
+| `apps/<project>/<env>.yaml` | One project/env for the ApplicationSet: `project`, `env`, `activeSite`, optional `service` and `sites` |
 | `charts/` | One directory per application Helm chart |
 | `charts/web-application/Chart.yaml` | Chart metadata (created by `helm create`) |
-| `charts/web-application/values.yaml` | All settings; `naming` builds the namespace, hostname and resource names |
+| `charts/web-application/values.yaml` | All settings; `naming` builds the namespace, hostname and resource names; `activeSite` picks the site that serves the site-less hostname |
 | `charts/web-application/files/index.html.tpl` | Page template (site and env label, title, one card per subject) |
 | `charts/web-application/files/styles.css.tpl` | Stylesheet template (accent colours generated from `colors`) |
 | `charts/web-application/files/ca.crt` | **Public** certificate of ArgoCD Local CA (no private key) |
 | `charts/web-application/templates/` | Kubernetes manifests, see [Templates](#templates) |
-| `scripts/issue-tls-cert.sh` | Issues or rotates the server certificate and creates the namespace and the TLS Secret |
-| `scripts/verify-app.sh` | 55 end-to-end checks for a deployed instance |
+| `scripts/setup-cert-manager.sh` | One-time: installs cert-manager, creates the intermediate CA and the `argocd-local-ca` ClusterIssuer |
+| `scripts/issue-tls-cert.sh` | Manual alternative to cert-manager (`tls.certManager.enabled: false`): issues the certificate and creates the namespace and the TLS Secret |
+| `scripts/set-active-site.sh` | Switches the active site of a project/env in Git, then waits until the route has moved, see [Switching the active site](#switching-the-active-site) |
+| `scripts/verify-app.sh` | End-to-end checks for a deployed instance (55, or 77 on the active site) |
 
 ### values.yaml
 
@@ -82,7 +88,8 @@ The important settings, grouped by purpose:
 | `podSecurityContext` | UID/GID 101, `runAsNonRoot`, seccomp `RuntimeDefault`, sysctl `net.ipv4.ip_unprivileged_port_start=0` | Runs as the image's `nginx` user; the sysctl lets that non-root user bind port 443 |
 | `securityContext` | `readOnlyRootFilesystem`, `allowPrivilegeEscalation: false`, `capabilities.drop: [ALL]` | Container hardening |
 | `serviceAccount.automount` | `false` | The pod never calls the Kubernetes API, so it gets no token |
-| `tls.secretName` | `""` (= `<fullname>-tls`) | Secret holding `tls.crt` / `tls.key`; created by the script, not by the chart |
+| `tls.secretName` | `""` (= `<fullname>-tls`) | Secret holding `tls.crt` / `tls.key`; created by cert-manager, not stored in Git |
+| `tls.certManager` | enabled, ClusterIssuer `argocd-local-ca`, `duration: 19800h` (825 days) | The chart's `Certificate`. Disable it to manage the Secret with `scripts/issue-tls-cert.sh` |
 | `tls.rotation` | not set (= `"1"`) | Change it to restart the pod after rotating the certificate |
 | `tls.caConfigMap.enabled` | `true` | Publishes `files/ca.crt` as ConfigMap `<fullname>-ca` |
 | `ingressRouteTCP` | enabled, entrypoint `websecure` | Traefik route with TLS passthrough |
@@ -102,6 +109,7 @@ The important settings, grouped by purpose:
 | `ingressroutetcp.yaml` | Traefik `IngressRouteTCP` | ``HostSNI(`a`) \|\| HostSNI(`b`)…`` built from the hostnames, `tls.passthrough: true`. See [The ingress route](#the-ingress-route) |
 | `nginx-config.yaml` | ConfigMap `<fullname>-config` | `default.conf`: a catch-all server (answers `/healthz` for probes, `421` for anything else) and the main server for `dnsNames` |
 | `configmap.yaml` | ConfigMap `<fullname>-html` | `index.html` and `styles.css`, rendered with `tpl` from `files/` |
+| `certificate.yaml` | cert-manager `Certificate` | Names = `dnsNames` (the same list as nginx's `server_name`), ECDSA P-256, `server auth` only. Sync wave `-1`: Argo CD waits until it's Ready before it applies the Deployment |
 | `ca-configmap.yaml` | ConfigMap `<fullname>-ca` | The public CA certificate, for clients in the namespace |
 | `networkpolicy.yaml` | NetworkPolicy | Ingress from Traefik (and the test client) on port `https`; egress only back to those same peers |
 | `serviceaccount.yaml` | ServiceAccount | From `helm create`, with `automountServiceAccountToken: false` |
@@ -141,9 +149,174 @@ The main server block (`nginx-config.yaml`):
 The same CA signs the Argo CD certificates (`argocd-server`, `argocd-repo-server`,
 `argocd-dex-server`), so one trusted root covers everything.
 
-#### The server certificate (issued by `scripts/issue-tls-cert.sh`)
+#### The intermediate CA and cert-manager (one-time: `scripts/setup-cert-manager.sh`)
 
-The script does the following, in order:
+Certificates are issued automatically when Argo CD syncs an Application, so a new project/env needs
+no manual certificate step. For that, the cluster has to be able to sign certificates, but the
+root key must stay on the workstation. So a second CA sits in between:
+
+```
+ArgoCD Local CA (root)          ~/argocd-tls/ca.key, only on the workstation; signs the intermediate once
+  └─ ArgoCD Local Issuing CA    ~/argocd-tls/issuing-ca.{crt,key}, and Secret cert-manager/argocd-local-issuing-ca
+       └─ nginx (each namespace) issued by cert-manager into Secret nginx-tls
+```
+
+| | |
+|---|---|
+| Intermediate | `CN=ArgoCD Local Issuing CA`, ECDSA P-256, `CA:TRUE, pathlen:0` (it can't create further CAs), valid 5 years |
+| cert-manager | Helm release `cert-manager` (v1.21.3, with CRDs) in namespace `cert-manager` |
+| ClusterIssuer | `argocd-local-ca` (type `CA`, uses the intermediate's Secret) |
+
+Browsers and clients still only trust the root. nginx sends its certificate together with the
+intermediate (`tls.crt` holds both), so the chain verifies without any client changes. If the
+cluster were ever compromised, only the intermediate would need replacing. The script is safe to
+re-run; it creates the intermediate only once.
+
+```bash
+scripts/setup-cert-manager.sh
+```
+
+#### How cert-manager was added, step by step
+
+The first four steps are in the cluster, done once by `scripts/setup-cert-manager.sh`. The rest are
+in the chart and scripts in this repo.
+
+**Step 1: install cert-manager.** The script installs the official chart with Helm:
+
+```bash
+helm repo add jetstack https://charts.jetstack.io
+helm upgrade --install cert-manager jetstack/cert-manager -n cert-manager --create-namespace \
+  --version v1.21.3 --set crds.enabled=true --wait
+```
+
+| Installed | What it does |
+|---|---|
+| Deployment `cert-manager` | The controller. It watches `Certificate` objects and gets them signed |
+| Deployment `cert-manager-webhook` | Validates cert-manager objects when they're created, so a broken `Certificate` is rejected straight away |
+| Deployment `cert-manager-cainjector` | Injects CA bundles into webhooks (used by cert-manager itself) |
+| CRDs | `Certificate`, `CertificateRequest`, `Issuer`, `ClusterIssuer` (plus `Order`/`Challenge` for ACME, unused here) |
+
+The version is pinned (`CERT_MANAGER_VERSION` in the script), and `crds.enabled=true` makes Helm
+install the CRDs together with the controller.
+
+**Step 2: create the intermediate CA, signed by the root.** This is plain `openssl`, the same way
+the server certificates used to be made:
+
+```bash
+openssl ecparam -name prime256v1 -genkey -noout -out issuing-ca.key           # ECDSA P-256 key
+openssl req -new -key issuing-ca.key -subj "/CN=ArgoCD Local Issuing CA" -out issuing-ca.csr
+openssl x509 -req -in issuing-ca.csr -CA ca.crt -CAkey ca.key -CAserial ca.srl \
+  -days 1826 -sha256 -extfile ext.cnf -out issuing-ca.crt                    # signed by the ROOT
+```
+
+The extensions in `ext.cnf` make it a restricted CA:
+
+| Extension | Meaning |
+|---|---|
+| `basicConstraints = critical, CA:TRUE, pathlen:0` | It may sign server certificates, but not another CA |
+| `keyUsage = critical, keyCertSign, cRLSign` | The key is only for signing certificates (and revocation lists) |
+| `subjectKeyIdentifier` / `authorityKeyIdentifier` | Link it to the root, so clients can build the chain |
+
+The script then checks it with `openssl verify -CAfile ca.crt -x509_strict` and saves it as
+`~/argocd-tls/issuing-ca.{crt,key}` (key mode `600`). It only does this if the files don't exist
+yet, so re-running the script never replaces the intermediate. This is the **only** time the root
+key is used.
+
+**Step 3: give the intermediate to cert-manager as a Secret.**
+
+```bash
+kubectl create secret tls argocd-local-issuing-ca -n cert-manager \
+  --cert=issuing-ca.crt --key=issuing-ca.key --dry-run=client -o yaml | kubectl apply -f -
+```
+
+It goes in the `cert-manager` namespace because a `ClusterIssuer` reads its Secret from there.
+`--dry-run … | kubectl apply` creates it, or updates it if it already exists.
+
+**Step 4: create the ClusterIssuer.** This tells cert-manager how to sign:
+
+```yaml
+apiVersion: cert-manager.io/v1
+kind: ClusterIssuer
+metadata:
+  name: argocd-local-ca
+spec:
+  ca:
+    secretName: argocd-local-issuing-ca   # sign with this CA's key
+```
+
+- **`ClusterIssuer`, not `Issuer`:** an `Issuer` works only in its own namespace. A
+  `ClusterIssuer` can be used from every namespace, which is what an ApplicationSet that keeps
+  creating new namespaces needs.
+- **Type `ca`:** signs with a CA key you provide. Other types are ACME (Let's Encrypt, which needs a
+  public domain), Vault, and self-signed.
+- The script waits for `condition=Ready`, which means cert-manager loaded the key and can sign.
+
+**Step 5: add a `Certificate` to the chart** (`templates/certificate.yaml`). This is the request,
+one per deployment:
+
+| Field | Value | Why |
+|---|---|---|
+| `secretName` | `nginx-tls` (`argocd-task.tlsSecretName`) | The Secret cert-manager writes, and the Deployment mounts. Same name as before, so the Deployment didn't change |
+| `commonName` | `nginx` | Same CN as the old certificates |
+| `dnsNames` | the `argocd-task.dnsNames` helper | The same list nginx's `server_name` uses: the public hostname plus the 4 in-cluster Service names. They can't drift apart |
+| `usages` | `digital signature`, `server auth` | Server certificate only, the same as the old ones |
+| `privateKey` | ECDSA 256, `rotationPolicy: Always` | A new key on every renewal |
+| `duration` | `19800h` (825 days) | The same lifetime as the other local certificates. Renewal is at 2/3, after about 550 days |
+| `issuerRef` | `ClusterIssuer argocd-local-ca` | Who signs it (step 4) |
+| annotation `argocd.argoproj.io/sync-wave: "-1"` | | Argo CD applies it **before** everything else and waits until it's Ready |
+
+**Step 6: make it switchable in `values.yaml`** (`tls.certManager`). `enabled: true` is the
+default. `false` drops the `Certificate`, and you go back to creating the Secret with
+`scripts/issue-tls-cert.sh`. `issuerRef` and `duration` can be changed per deployment.
+
+**Step 7: what happens on every Argo CD sync**, with no manual step:
+
+```
+Argo CD sync, wave -1:  Certificate nginx  ─▶ cert-manager creates a CertificateRequest
+                                             ─▶ ClusterIssuer argocd-local-ca signs it (intermediate key)
+                                             ─▶ Secret nginx-tls: tls.crt (server + intermediate), tls.key, ca.crt
+                                             ─▶ Certificate becomes Ready (Argo CD's built-in health check)
+Argo CD sync, wave 0:   Deployment, Service, route... ─▶ the pod mounts nginx-tls and starts
+```
+
+A brand-new namespace gets its certificate within seconds. A Secret that already exists but wasn't
+issued by cert-manager (for example, one from `issue-tls-cert.sh`) is replaced on the first sync.
+The Secret isn't in Git, so Argo CD doesn't show it as out of sync and never prunes it.
+
+**Step 8: adapt `verify-app.sh` to the chain.** `tls.crt` now holds two certificates (server, then
+intermediate). The chain check passes the file as the untrusted intermediates too:
+
+```bash
+openssl verify -CAfile ~/argocd-tls/ca.crt -untrusted tls.crt -x509_strict tls.crt
+```
+
+All the other checks read the first certificate in the file, which is the server's.
+
+**Step 9: update the texts.** `NOTES.txt` now says the Secret is issued by cert-manager (and shows
+how to check the `Certificate`). `issue-tls-cert.sh` says it's only needed with
+`tls.certManager.enabled: false`.
+
+**How it was tested:** a brand-new project (`certtest`, namespace `certtest-nginx-infra1-np`) was
+deployed with **no** Secret and without running `issue-tls-cert.sh`. cert-manager created
+`nginx-tls` within seconds, the pod started, and `verify-app.sh` passed 55 of 55. nginx served the
+chain `nginx ← ArgoCD Local Issuing CA ← ArgoCD Local CA`. The test namespace was then deleted.
+
+**Looking at it in the cluster:**
+
+```bash
+kubectl get clusterissuer argocd-local-ca                      # READY True
+kubectl -n <namespace> get certificate,certificaterequest      # READY True, SECRET nginx-tls
+kubectl -n <namespace> describe certificate nginx              # events: issued, renewal time
+kubectl -n <namespace> get secret nginx-tls -o jsonpath='{.data.tls\.crt}' | base64 -d \
+  | openssl crl2pkcs7 -nocrl -certfile /dev/stdin | openssl pkcs7 -print_certs -noout   # both certificates
+```
+
+If a `Certificate` stays not-Ready, `kubectl -n <namespace> describe certificaterequest` and
+`kubectl -n cert-manager logs deploy/cert-manager` show why.
+
+#### Manual certificates (`scripts/issue-tls-cert.sh`)
+
+Only needed with `tls.certManager.enabled: false`. The script does the following, in order:
 
 1. **Renders the chart for each site** (`helm template` with the same `naming` values the
    ApplicationSet passes, in namespace `{project}-{service}-{site}-{env}`) and reads the Service
@@ -177,8 +350,9 @@ Local copies made before the script was changed to per-namespace folders are at
 | Item | Where | In Git? |
 |---|---|---|
 | CA public certificate | `charts/web-application/files/ca.crt` → ConfigMap `<fullname>-ca` | **Yes**: it's public, and changes to it go through review |
-| CA private key | `~/argocd-tls/ca.key` | **No** |
-| Server certificate + private key | Secret `<fullname>-tls` in the namespace, plus the local copy | **No** |
+| Root CA private key | `~/argocd-tls/ca.key` | **No**, and never in the cluster either |
+| Intermediate CA private key | `~/argocd-tls/issuing-ca.key`, Secret `cert-manager/argocd-local-issuing-ca` | **No** |
+| Server certificate + private key | Secret `<fullname>-tls` in the namespace (created by cert-manager) | **No** |
 
 Publishing a custom CA's certificate in a ConfigMap is the documented Kubernetes practice
 ([Manage TLS Certificates in a Cluster](https://kubernetes.io/docs/tasks/tls/managing-tls-in-a-cluster/):
@@ -189,8 +363,11 @@ ConfigMap as its default target, and Argo CD keeps trusted certificates in
 
 #### Rotating the server certificate
 
+cert-manager renews each certificate by itself at 2/3 of its lifetime (after about 550 days). nginx
+reads the certificate only at start, so restart the pod after a renewal (or to force a new
+certificate, delete the Secret first; cert-manager issues a new one within seconds):
+
 ```bash
-scripts/issue-tls-cert.sh --project <p> --env <e> [--site <s>]
 kubectl -n <namespace> rollout restart deployment/nginx
 ```
 
@@ -281,10 +458,9 @@ Without Argo CD (for example, for a quick test), the application chart deploys w
 the repo root (Argo CD itself is installed from [argocd-platform](https://github.com/liaalfandary-idf/argocd-platform)):
 
 ```bash
-# the application (the TLS Secret must exist, see "Certificates")
-scripts/issue-tls-cert.sh --site infra1
+# the application (cert-manager issues its certificate, see "Certificates")
 helm upgrade --install lia-temp-page-nginx-infra1-np charts/web-application \
-  -n lia-temp-page-nginx-infra1-np --set naming.site=infra1
+  -n lia-temp-page-nginx-infra1-np --create-namespace --set naming.site=infra1
 scripts/verify-app.sh lia-temp-page-nginx-infra1-np
 ```
 
@@ -313,13 +489,17 @@ doesn't change.
 | Namespace (and Application name) | `{project}-{service}-{site}-{env}` | `lia-temp-page-nginx-infra1-np` |
 | Hostname | `{project}.{env}.{service}.{site}.localhost` | `lia-temp-page.np.nginx.infra1.localhost` |
 | Hostname when `env` is `prod` | `{project}.{service}.{site}.localhost` | `lia-temp-page.nginx.infra1.localhost` |
+| Site-less hostname (active site only) | `{project}.{env}.{service}.localhost` | `lia-temp-page.np.nginx.localhost` |
+| Site-less hostname when `env` is `prod` | `{project}.{service}.localhost` | `lia-temp-page.nginx.localhost` |
 | Resource names in the namespace | `{service}` | `nginx`, `nginx-tls`, `nginx-config`... |
 
 The chart builds the hostname and resource names itself from its `naming` values. The
 ApplicationSet only has to:
 
-1. pass `naming.project`, `naming.service`, `naming.site` and `naming.env` to the chart, and
-2. deploy into the namespace `{project}-{service}-{site}-{env}`.
+1. pass `naming.project`, `naming.service`, `naming.site` and `naming.env` to the chart,
+2. pass the same `activeSite` to every site of a pair (see
+   [Switching the active site](#switching-the-active-site)), and
+3. deploy into the namespace `{project}-{service}-{site}-{env}`.
 
 If the namespace doesn't follow the pattern, the chart still renders, and `NOTES.txt` warns.
 
@@ -338,17 +518,15 @@ If the namespace doesn't follow the pattern, the chart still renders, and `NOTES
    `argocd repo add git@github.com:liaalfandary-idf/argocd-task.git --ssh-private-key-path ~/argocd-tls/argocd-task-deploy`.
    `argocd repo list` must show "Successful".
 
-### Step 2: issue the certificates
-
-Each site's namespace needs its TLS Secret before the pod can start. Use the same values the
-ApplicationSet will use:
+### Step 2: one-time cluster setup for certificates (skip if already done)
 
 ```bash
-scripts/issue-tls-cert.sh --project lia-temp-page --env np     # both sites (infra1, infra2)
+scripts/setup-cert-manager.sh
 ```
 
-It creates both namespaces (Pod Security `restricted`) and a Secret `nginx-tls` in each, and prints
-the certificate's names. Repeat it for every project/env you add.
+After this there's no certificate step per application. When Argo CD syncs a new Application, the
+chart's `Certificate` is applied first, cert-manager creates `nginx-tls` in the new namespace, and
+then the Deployment starts. See [Certificates](#certificates).
 
 ### Step 3: write the ApplicationSet (exercise)
 
@@ -367,6 +545,8 @@ creates everything in that folder in the `argocd` namespace, so Helm manages the
 6. **Sync:** the same as the old `lia-temp-page` Application: automated with `prune` and `selfHeal`,
    `CreateNamespace=true`, and `managedNamespaceMetadata` with the three Pod Security `restricted`
    labels. Keep the `resources-finalizer.argocd.argoproj.io` finalizer on the generated Applications.
+7. **Active site:** pass the pair's `activeSite` field to the chart as the top-level value
+   `activeSite` (the same value for both sites; `infra1` when the field is missing).
 
 **Hints** (Argo CD docs, "Generators"):
 
@@ -376,6 +556,9 @@ creates everything in that folder in the `argocd` namespace, so Helm manages the
   default list when the field is missing.
 - `goTemplate: true` gives you Sprig functions, such as `default`, for optional fields.
 - Pass values to the chart with `spec.template.spec.source.helm.valuesObject` (or `parameters`).
+- With the git files generator, every key of an `apps/*/*.yaml` file is a parameter, so `activeSite`
+  is `.activeSite`. If a file has no such key, `{{ default "infra1" .activeSite }}` fills it in
+  (unless you set `goTemplateOptions: ["missingkey=error"]`, which makes a missing key an error).
 - See exactly what it will generate before you apply it:
   `argocd appset generate argocd/applications/web-application.yaml`
 
@@ -385,6 +568,10 @@ creates everything in that folder in the `argocd` namespace, so Helm manages the
 |---|---|
 | `lia-temp-page-nginx-infra1-np` | `https://lia-temp-page.np.nginx.infra1.localhost` |
 | `lia-temp-page-nginx-infra2-np` | `https://lia-temp-page.np.nginx.infra2.localhost` |
+
+Both Applications get `activeSite: infra1`, so only infra1's IngressRouteTCP also matches
+`lia-temp-page.np.nginx.localhost`:
+`kubectl -n lia-temp-page-nginx-infra1-np get ingressroutetcp nginx -o jsonpath='{.spec.routes[0].match}'`.
 
 Then add a `prod` pair, generate again, and check that its hostnames have no env.
 
@@ -407,30 +594,86 @@ scripts/verify-app.sh lia-temp-page-nginx-infra1-np
 scripts/verify-app.sh lia-temp-page-nginx-infra2-np
 ```
 
-Expect `Result: 55 passed, 0 failed` for each. Then open both hostnames. The label above the title
+Expect `Result: 0 failed` for each: 55 checks on the standby site, 77 on the active one (it
+also tests the site-less hostname, which its route lists). Then open both hostnames. The label above the title
 shows which site served the page. Every `*.localhost` name resolves to your machine, and your
 browsers already trust the CA.
 
 ### Moving from the single `lia-temp-page` Application
 
-The old Application tracks `main` and deploys to namespace `lia-temp-page`. Once this chart is on
-`main`, it would render the new names into that old namespace, which has no `nginx-tls` Secret. So
-switch over in this order:
+The old Application tracks `main` and deploys to namespace `lia-temp-page`. With the new chart on
+`main`, it renders the new names into that namespace, and its route claims the same hostname as
+infra1 (`lia-temp-page.np.nginx.infra1.localhost`). Remove it:
 
-1. Do steps 2–5 with `targetRevision` set to the branch that has the new chart. Both versions run
-   side by side, because their hostnames differ.
-2. Merge the branch into `main`, and set the ApplicationSet's `targetRevision` to `main`.
-3. In argocd-platform, delete `argocd/applications/lia-temp-page.yaml`, push, and
+1. In argocd-platform, delete `argocd/applications/lia-temp-page.yaml`, push, and
    `helm upgrade argocd argocd -n argocd`. The finalizer deletes the old resources.
-4. `kubectl delete namespace lia-temp-page` (it still holds the old TLS Secret).
+2. `kubectl delete namespace lia-temp-page` (it still holds the old TLS Secret).
+
+### Switching the active site
+
+Each project/env has one more hostname without the site, `{project}.{env}.{service}.localhost`
+(`{project}.{service}.localhost` for prod). Traefik routes it to the **active** site only;
+`infra1` is the default.
+
+**How it works.** The chart value `activeSite` (the same in every site's Application) decides:
+
+| | Active site | Standby site |
+|---|---|---|
+| IngressRouteTCP | `HostSNI(<site hostname>) \|\| HostSNI(<site-less hostname>)` | `HostSNI(<site hostname>)` |
+| nginx `server_name` | site hostname + site-less hostname | the same |
+| Certificate SANs | site hostname + site-less hostname | the same |
+
+Only the route differs. Both sites always have the site-less hostname in their certificate and
+nginx config, so a switch only moves a Traefik route: cert-manager issues nothing, no pod restarts,
+and the standby site is ready to take over at any moment. In the chart:
+
+- `_tls.tpl`: `argocd-task.globalHost` builds the site-less hostname, `argocd-task.isActive`
+  compares `activeSite` with `naming.site` (and fails on an invalid `activeSite`),
+  `argocd-task.servedHosts` = site hosts + site-less host (used by `dnsNames`, so by nginx and the
+  Certificate, and by `helm test`), and `argocd-task.routeHosts` = what the IngressRouteTCP matches.
+- `NOTES.txt` says whether this site is the active one.
+
+**Where the value lives.** In Git, in the ApplicationSet's apps file, e.g.
+`apps/lia-temp-set/np.yaml`:
+
+```yaml
+project: lia-temp-set
+env: np
+activeSite: infra1
+```
+
+A `kubectl patch` of the routes wouldn't last: `selfHeal` reverts anything that differs from Git.
+
+**Switch:**
+
+```bash
+scripts/set-active-site.sh apps/lia-temp-set/np.yaml infra2
+```
+
+The script:
+
+1. checks that `infra2` is one of the pair's sites (`sites`, default `infra1 infra2`),
+2. sets `activeSite: infra2` in the file, commits only that file and pushes it (`--no-push` to
+   commit only),
+3. waits (up to `TIMEOUT`, default 420 s) until infra2's IngressRouteTCP matches the site-less
+   hostname and every other site's doesn't. The ApplicationSet and Argo CD each poll Git about
+   every 3 minutes, so this can take a few minutes. `--no-wait` skips it.
+4. opens `https://<site-less hostname>/` and checks the page's label shows `infra2`.
+
+Switch back the same way, with `infra1`.
+
+**During the switch** the two Applications sync independently. For a few seconds, both routes
+or neither may list the site-less hostname. With both, Traefik picks one of them; with neither,
+connections to it fail until the second sync. The site hostnames keep working throughout.
 
 ### Day-to-day operation
 
 | Task | How |
 |---|---|
-| New application (project/env) | `scripts/issue-tls-cert.sh --project <p> --env <e>`, then add the pair to the ApplicationSet, push, `helm upgrade` in argocd-platform |
+| New application (project/env) | Add the pair to the ApplicationSet, push, `helm upgrade` in argocd-platform. Certificates are issued automatically |
 | Change the page or settings | Edit `values.yaml` (all instances) or the ApplicationSet's values (one pair), commit, push. Don't use `helm upgrade` on the app namespaces: `selfHeal` reverts it |
-| Rotate a certificate | `scripts/issue-tls-cert.sh --project <p> --env <e>`, then `kubectl -n <ns> rollout restart deployment/nginx` |
+| Rotate a certificate | `kubectl -n <ns> delete secret nginx-tls` (cert-manager issues a new one), then `kubectl -n <ns> rollout restart deployment/nginx` |
+| Change the active site | `scripts/set-active-site.sh apps/<project>/<env>.yaml <site>` |
 | Check health | `scripts/verify-app.sh <namespace>` |
 | Remove an application | Remove its pair from the ApplicationSet. The ApplicationSet deletes the generated Applications, and their finalizer deletes the resources. Then delete the namespaces if you no longer need the Secrets |
 
