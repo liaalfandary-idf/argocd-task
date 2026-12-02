@@ -72,10 +72,23 @@ service:
 extraHosts: []
 
 tls:
-  # kubernetes.io/tls Secret with the server certificate signed by "ArgoCD Local CA".
-  # Created outside Git by scripts/issue-tls-cert.sh (the private key never goes in the repo).
-  # Empty = "<fullname>-tls". The Secret must exist before the pod can start.
+  # kubernetes.io/tls Secret with the server certificate (chain: ArgoCD Local CA ->
+  # ArgoCD Local Issuing CA -> server). Empty = "<fullname>-tls".
+  # The private key never goes in the repo: cert-manager creates the Secret in the cluster.
   secretName: ""
+  # cert-manager Certificate for every DNS name of this app (public hostnames + in-cluster
+  # Service names). Argo CD syncs it first (sync wave -1), cert-manager signs it with the
+  # ClusterIssuer from scripts/setup-cert-manager.sh, then the Deployment starts.
+  # Disable it to manage the Secret by hand with scripts/issue-tls-cert.sh instead.
+  certManager:
+    enabled: true
+    issuerRef:
+      kind: ClusterIssuer
+      name: argocd-local-ca
+    # Same lifetime as the other local certificates. nginx loads the certificate at start,
+    # so after cert-manager renews it (at 2/3 of the lifetime) restart the pod once:
+    # kubectl -n <namespace> rollout restart deployment/<fullname>
+    duration: 19800h      # 825 days
   # Public CA certificate (files/ca.crt) published as ConfigMap "<fullname>-ca" so clients
   # in the namespace can verify the server
   caConfigMap:

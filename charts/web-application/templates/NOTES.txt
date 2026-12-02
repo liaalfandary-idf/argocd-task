@@ -12,6 +12,10 @@ In-cluster clients: https://{{ include "argocd-task.fullname" . }}.{{ .Release.N
 
 WARNING: deployed to namespace "{{ .Release.Namespace }}", but the naming convention expects "{{ $ns }}"
 {{- end }}
-
+{{ if .Values.tls.certManager.enabled }}
+TLS Secret {{ include "argocd-task.tlsSecretName" . }} is issued by cert-manager ({{ .Values.tls.certManager.issuerRef.kind }} {{ .Values.tls.certManager.issuerRef.name }}):
+  kubectl -n {{ .Release.Namespace }} get certificate {{ include "argocd-task.fullname" . }}
+{{- else }}
 TLS Secret required in this namespace: {{ include "argocd-task.tlsSecretName" . }}
 (create or rotate it with: scripts/issue-tls-cert.sh --project {{ .Values.naming.project }} --service {{ .Values.naming.service }} --env {{ .Values.naming.env }} --site {{ .Values.naming.site }})
+{{- end }}
