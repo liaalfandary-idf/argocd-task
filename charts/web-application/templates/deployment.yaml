@@ -1,3 +1,8 @@
+{{- /* One copy per site in .Values.sites; inside, "." is that site (see "argocd-task.site") */ -}}
+{{- range $name, $site := .Values.sites }}
+{{- $ctx := dict }}{{- include "argocd-task.site" (list $ $name $site $ctx) }}
+{{- with $ctx }}
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -15,8 +20,8 @@ spec:
     metadata:
       annotations:
         # Roll the pod when the page or nginx config changes
-        checksum/html: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
-        checksum/nginx: {{ include (print $.Template.BasePath "/nginx-config.yaml") . | sha256sum }}
+        checksum/html: {{ include "argocd-task.pageFiles" . | sha256sum }}
+        checksum/nginx: {{ include "argocd-task.nginxConf" . | sha256sum }}
         # Bump to restart the pod after rotating the TLS Secret
         tls/rotation: {{ .Values.tls.rotation | default "1" | quote }}
         {{- with .Values.podAnnotations }}
@@ -105,3 +110,6 @@ spec:
       tolerations:
         {{- toYaml . | nindent 8 }}
       {{- end }}
+
+{{- end }}
+{{- end }}

@@ -109,7 +109,7 @@ done
 
 # ---------------------------------------------------------------------------
 section "5. Pod hardening"
-POD=$(kubectl get pod -n "$NS" -l app.kubernetes.io/name=argocd-task,app.kubernetes.io/component!=test \
+POD=$(kubectl get pod -n "$NS" -l app.kubernetes.io/name=argocd-task,app.kubernetes.io/instance="$NAME",app.kubernetes.io/component!=test \
       --field-selector=status.phase=Running -o jsonpath='{.items[0].metadata.name}')
 echo "  pod: $POD"
 X() { kubectl exec -n "$NS" "$POD" -- sh -c "$1" 2>&1; }

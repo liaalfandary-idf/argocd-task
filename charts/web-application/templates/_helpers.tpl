@@ -47,7 +47,7 @@ Selector labels
 */}}
 {{- define "argocd-task.selectorLabels" -}}
 app.kubernetes.io/name: {{ include "argocd-task.name" . }}
-app.kubernetes.io/instance: {{ .Release.Name }}
+app.kubernetes.io/instance: {{ include "argocd-task.fullname" . }}
 {{- end }}
 
 {{/*
@@ -58,5 +58,20 @@ Create the name of the service account to use
 {{- default (include "argocd-task.fullname" .) .Values.serviceAccount.name }}
 {{- else }}
 {{- default "default" .Values.serviceAccount.name }}
+{{- end }}
+{{- end }}
+
+{{/*
+Template context for one site, so each template renders once per entry in .Values.sites.
+Usage: {{- $ctx := dict }}{{- include "argocd-task.site" (list $ $name $site $ctx) }}
+Fills $ctx like the root context, except .Values = top-level values merged with the
+site's own values, and fullnameOverride = the site key (all resource names derive from it).
+*/}}
+{{- define "argocd-task.site" -}}
+{{- $root := index . 0 }}{{- $name := index . 1 }}{{- $site := index . 2 }}{{- $ctx := index . 3 }}
+{{- $values := mergeOverwrite (omit (deepCopy $root.Values) "sites") (deepCopy (default dict $site)) (dict "fullnameOverride" $name) }}
+{{- $_ := set $ctx "Values" $values }}
+{{- range $k := list "Release" "Chart" "Files" "Template" "Capabilities" }}
+{{- $_ := set $ctx $k (index $root $k) }}
 {{- end }}
 {{- end }}

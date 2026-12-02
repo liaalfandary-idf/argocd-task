@@ -1,10 +1,15 @@
-Your page is served over HTTPS (TLS passthrough to nginx, certificate from ArgoCD Local CA):
+Your pages are served over HTTPS (TLS passthrough to nginx, certificates from ArgoCD Local CA):
+{{- range $name, $site := .Values.sites }}
+{{- $ctx := dict }}{{- include "argocd-task.site" (list $ $name $site $ctx) }}
+{{- with $ctx }}
+
+{{ $name }}:
 {{- range .Values.hosts }}
   https://{{ . }}/
 {{- end }}
+  In-cluster: https://{{ include "argocd-task.fullname" . }}.{{ .Release.Namespace }}.svc/ (verify with ConfigMap {{ include "argocd-task.fullname" . }}-ca)
+  TLS Secret required: {{ include "argocd-task.tlsSecretName" . }}
+{{- end }}
+{{- end }}
 
-In-cluster clients: https://{{ include "argocd-task.fullname" . }}.{{ .Release.Namespace }}.svc/
-(verify with ConfigMap {{ include "argocd-task.fullname" . }}-ca)
-
-TLS Secret required in this namespace: {{ include "argocd-task.tlsSecretName" . }}
-(create or rotate it with scripts/issue-tls-cert.sh {{ .Release.Namespace }})
+Create or rotate the TLS Secrets with: scripts/issue-tls-cert.sh {{ .Release.Namespace }}

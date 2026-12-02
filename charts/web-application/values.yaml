@@ -11,8 +11,6 @@ image:
 
 imagePullSecrets: []
 nameOverride: ""
-# Fixed name: it is baked into the TLS certificate (CN and SANs), see scripts/issue-tls-cert.sh
-fullnameOverride: lia-temp-page
 
 serviceAccount:
   create: true
@@ -53,11 +51,25 @@ service:
   type: ClusterIP
   port: 443
 
-# Public hostnames - the ONLY place they are written. Everything else is derived from this list:
-# Traefik HostSNI match, nginx server_name, certificate SANs (scripts/issue-tls-cert.sh), helm test.
-# After adding a host, re-run scripts/issue-tls-cert.sh so the certificate covers it.
-hosts:
-  - lia-temp-page.localhost
+# One nginx web page per entry. Each site gets its own Deployment, Service, ConfigMaps,
+# NetworkPolicy, IngressRouteTCP and TLS Secret, all named after the key.
+#   key   = resource name (baked into the TLS certificate; a lowercase DNS label)
+#   hosts = public hostnames - the ONLY place they are written. Traefik HostSNI, nginx
+#           server_name, certificate SANs (scripts/issue-tls-cert.sh) and helm test use them.
+#   page files = every file in files/<key>/ is served at /<file name>; a ".tpl" suffix is
+#           dropped and the file is rendered with this site's values (.Values.page, .Values.subjects...)
+# Any other top-level value (page, subjects, colors, image, resources...) can be overridden
+# per site by setting it under the site's key.
+# After adding a site or a host, re-run scripts/issue-tls-cert.sh so its certificate covers it.
+sites:
+  lia-temp-page:
+    hosts:
+      - lia-temp-page.localhost
+  lia-temp-page-2:
+    hosts:
+      - lia-temp-page-2.localhost
+    page:
+      title: ArgoCD task temp 2
 
 tls:
   # kubernetes.io/tls Secret with the server certificate signed by "ArgoCD Local CA".

@@ -1,3 +1,23 @@
+{{- /*
+The site's page: every file in files/<site>/ becomes one key of the ConfigMap, served by nginx
+at /<file name>. A ".tpl" suffix is dropped and the file is rendered with the site's values.
+*/ -}}
+{{- define "argocd-task.pageFiles" -}}
+{{- $site := . }}
+{{- $files := .Files.Glob (printf "files/%s/*" .Values.fullnameOverride) }}
+{{- if not $files }}
+{{- fail (printf "site %q has no page files: create files/%s/index.html.tpl" .Values.fullnameOverride .Values.fullnameOverride) }}
+{{- end }}
+{{- range $path, $_ := $files }}
+{{ base $path | trimSuffix ".tpl" }}: |-
+  {{- tpl ($site.Files.Get $path) $site | nindent 2 }}
+{{- end }}
+{{- end }}
+
+{{- range $name, $site := .Values.sites }}
+{{- $ctx := dict }}{{- include "argocd-task.site" (list $ $name $site $ctx) }}
+{{- with $ctx }}
+---
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -5,7 +25,6 @@ metadata:
   labels:
     {{- include "argocd-task.labels" . | nindent 4 }}
 data:
-  index.html: |-
-    {{- tpl (.Files.Get "files/index.html.tpl") . | nindent 4 }}
-  styles.css: |-
-    {{- tpl (.Files.Get "files/styles.css.tpl") . | nindent 4 }}
+  {{- include "argocd-task.pageFiles" . | nindent 2 }}
+{{- end }}
+{{- end }}
