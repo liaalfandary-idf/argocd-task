@@ -53,7 +53,7 @@ echo "$PROJECT/$ENVIRONMENT: https://$GLOBAL/  active site $OLD -> $NEW"
 
 # 1. Git: set activeSite in the apps file, commit, push
 if [ "$OLD" = "$NEW" ] && grep -q '^activeSite:' "$FILE"; then
-  echo "Already active in Git; only checking the cluster."
+  echo "Already active in Git: nothing to commit."
 else
   if grep -q '^activeSite:' "$FILE"; then
     sed -i "s/^activeSite:.*/activeSite: $NEW/" "$FILE"

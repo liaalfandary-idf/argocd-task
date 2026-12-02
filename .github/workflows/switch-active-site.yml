@@ -1,0 +1,47 @@
+# Switch the active site of a project/env from GitHub: Actions -> "Switch active site" -> Run workflow,
+# or `gh workflow run switch-active-site.yml -f app=lia-temp-set/np -f site=infra2`, or the REST API.
+# It only changes Git (scripts/set-active-site.sh --no-wait); Argo CD moves the route on its next poll.
+name: Switch active site
+
+on:
+  workflow_dispatch:                 # the "Run workflow" button and its form
+    inputs:
+      app:
+        description: "Apps file without .yaml, e.g. lia-temp-set/np"
+        required: true
+        type: string
+      site:
+        description: "Site that should serve the site-less hostname"
+        required: true
+        type: choice
+        options: [infra1, infra2]
+
+permissions:
+  contents: write                    # the job's GITHUB_TOKEN may push commits, nothing else
+
+concurrency:
+  group: switch-${{ inputs.app }}    # never two switches of the same app at once
+  cancel-in-progress: false
+
+jobs:
+  switch:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main                  # always change the branch Argo CD tracks
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install pyyaml      # the script reads the apps file with PyYAML
+
+      - name: Switch
+        env:                         # inputs go in as env vars, never pasted into the script
+          APP: ${{ inputs.app }}
+          SITE: ${{ inputs.site }}
+        run: |
+          [[ "$APP" =~ ^[a-z0-9-]+/[a-z0-9-]+$ ]] || { echo "Invalid app: $APP" >&2; exit 1; }
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          scripts/set-active-site.sh "apps/$APP.yaml" "$SITE" --no-wait
