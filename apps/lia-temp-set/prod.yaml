@@ -2,7 +2,7 @@ project: lia-temp-set
 env: prod
 # site that serves the site-less hostname lia-temp-set.np.nginx.localhost
 # (change it with scripts/set-active-site.sh)
-activeSite: il
+activeSite: us
 # optional overrides:
 # service: nginx
 sites: [il,us]
