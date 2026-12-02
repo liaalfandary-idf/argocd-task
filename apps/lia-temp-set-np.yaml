@@ -1,0 +1,5 @@
+project: lia-temp-set
+env: np
+# optional overrides:
+# service: nginx
+# sites: [infra1]
