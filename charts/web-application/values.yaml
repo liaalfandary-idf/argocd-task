@@ -11,6 +11,22 @@ image:
 
 imagePullSecrets: []
 nameOverride: ""
+# Resource names (Deployment, Service, ConfigMaps, Secret...). Empty = naming.service
+fullnameOverride: ""
+
+# Naming convention. The ApplicationSet sets these for each Application it generates;
+# everything below is derived from them, so names never drift apart:
+#   namespace (Application destination): {project}-{service}-{site}-{env}
+#   hostname:                            {project}.{env}.{service}.{site}.localhost
+#                                        ({project}.{service}.{site}.localhost when env is "prod")
+#   resource names:                      {service}  (each Application has its own namespace)
+# Each value must be a lowercase DNS label (a-z, 0-9, "-").
+# After changing any of them, issue the certificate again: scripts/issue-tls-cert.sh
+naming:
+  project: lia-temp-page
+  service: nginx
+  site: infra1
+  env: np
 
 serviceAccount:
   create: true
@@ -51,25 +67,9 @@ service:
   type: ClusterIP
   port: 443
 
-# One nginx web page per entry. Each site gets its own Deployment, Service, ConfigMaps,
-# NetworkPolicy, IngressRouteTCP and TLS Secret, all named after the key.
-#   key   = resource name (baked into the TLS certificate; a lowercase DNS label)
-#   hosts = public hostnames - the ONLY place they are written. Traefik HostSNI, nginx
-#           server_name, certificate SANs (scripts/issue-tls-cert.sh) and helm test use them.
-#   page files = every file in files/<key>/ is served at /<file name>; a ".tpl" suffix is
-#           dropped and the file is rendered with this site's values (.Values.page, .Values.subjects...)
-# Any other top-level value (page, subjects, colors, image, resources...) can be overridden
-# per site by setting it under the site's key.
-# After adding a site or a host, re-run scripts/issue-tls-cert.sh so its certificate covers it.
-sites:
-  lia-temp-page:
-    hosts:
-      - lia-temp-page.localhost
-  lia-temp-page-2:
-    hosts:
-      - lia-temp-page-2.localhost
-    page:
-      title: ArgoCD task temp 2
+# Additional public hostnames, on top of the one built from `naming`. Traefik HostSNI,
+# nginx server_name, certificate SANs (scripts/issue-tls-cert.sh) and helm test use them all.
+extraHosts: []
 
 tls:
   # kubernetes.io/tls Secret with the server certificate signed by "ArgoCD Local CA".

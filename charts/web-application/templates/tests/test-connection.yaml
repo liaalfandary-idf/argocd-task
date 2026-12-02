@@ -1,8 +1,3 @@
-{{- /* One copy per site in .Values.sites; inside, "." is that site (see "argocd-task.site") */ -}}
-{{- range $name, $site := .Values.sites }}
-{{- $ctx := dict }}{{- include "argocd-task.site" (list $ $name $site $ctx) }}
-{{- with $ctx }}
----
 apiVersion: v1
 kind: Pod
 metadata:
@@ -33,10 +28,10 @@ spec:
           set -e;
           curl -fsS --cacert /etc/ca/ca.crt -o /dev/null
           https://{{ include "argocd-task.fullname" . }}.{{ .Release.Namespace }}.svc:{{ .Values.service.port }}/ &&
-          {{- range .Values.hosts }}
+          {{- range splitList " " (include "argocd-task.hosts" .) }}
           curl -fsS --cacert /etc/ca/ca.crt -o /dev/null
-          --connect-to {{ . }}:{{ $ctx.Values.service.port }}:{{ include "argocd-task.fullname" $ctx }}:{{ $ctx.Values.service.port }}
-          https://{{ . }}:{{ $ctx.Values.service.port }}/ &&
+          --connect-to {{ . }}:{{ $.Values.service.port }}:{{ include "argocd-task.fullname" $ }}:{{ $.Values.service.port }}
+          https://{{ . }}:{{ $.Values.service.port }}/ &&
           {{- end }}
           echo "TLS verified against ArgoCD Local CA"
       securityContext:
@@ -54,6 +49,3 @@ spec:
       configMap:
         name: {{ include "argocd-task.fullname" . }}-ca
   restartPolicy: Never
-
-{{- end }}
-{{- end }}

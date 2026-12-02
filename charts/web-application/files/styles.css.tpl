@@ -126,7 +126,7 @@ h1 {
   min-width: 0;
 }
 
-.subjects {
+.hello {
   font-size: 0.78rem;
   font-weight: 600;
   letter-spacing: 0.06em;

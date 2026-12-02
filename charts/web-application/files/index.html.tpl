@@ -10,12 +10,13 @@
   <body>
     <main class="page">
       <header class="hero">
+        <p class="eyebrow">{{ .Values.naming.site | html }} · {{ .Values.naming.env | html }}</p>
         <h1>{{ .Values.page.title | html }}</h1>
       </header>
 
       <ul class="grid">
         {{- range $i, $subject := .Values.subjects }}
-        <li class="card c{{ mod $i (len $.Values.colors) }}"><span class="avatar" aria-hidden="true">{{ substr 0 1 $subject | upper | html }}</span><span class="greeting"><span class="subjects">Subject {{$i}}</span> <span class="name">{{ $subject | html }}</span></span></li>
+        <li class="card c{{ mod $i (len $.Values.colors) }}"><span class="avatar" aria-hidden="true">{{ substr 0 1 $subject | upper | html }}</span><span class="greeting"><span class="hello">Hello</span> <span class="name">{{ $subject | html }}</span></span></li>
         {{- end }}
       </ul>
 

@@ -3,9 +3,35 @@
 {{- .Values.tls.secretName | default (printf "%s-tls" (include "argocd-task.fullname" .)) -}}
 {{- end }}
 
-{{/* Public hostnames from values.yaml (at least one is required) */}}
+{{/* The naming values, checked once: each must be a lowercase DNS label */}}
+{{- define "argocd-task.naming" -}}
+{{- range $key := list "project" "service" "site" "env" }}
+{{- $v := required (printf "values: naming.%s is required" $key) (index $.Values.naming $key) | toString }}
+{{- if not (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$" $v) }}
+{{- fail (printf "values: naming.%s=%q must be a lowercase DNS label (a-z, 0-9, \"-\")" $key $v) }}
+{{- end }}
+{{- end }}
+{{- end }}
+
+{{/* The namespace the convention expects: {project}-{service}-{site}-{env} */}}
+{{- define "argocd-task.expectedNamespace" -}}
+{{- include "argocd-task.naming" . }}
+{{- with .Values.naming }}{{ .project }}-{{ .service }}-{{ .site }}-{{ .env }}{{ end }}
+{{- end }}
+
+{{/* The public hostname: {project}.{env}.{service}.{site}.localhost, without the env for prod */}}
+{{- define "argocd-task.host" -}}
+{{- include "argocd-task.naming" . }}
+{{- with .Values.naming }}
+{{- if eq (toString .env) "prod" }}{{ .project }}.{{ .service }}.{{ .site }}.localhost
+{{- else }}{{ .project }}.{{ .env }}.{{ .service }}.{{ .site }}.localhost
+{{- end }}
+{{- end }}
+{{- end }}
+
+{{/* All public hostnames, space separated: the conventional one + extraHosts */}}
 {{- define "argocd-task.hosts" -}}
-{{- required "values.yaml: hosts must list at least one hostname" .Values.hosts | join " " -}}
+{{- prepend (.Values.extraHosts | default list) (include "argocd-task.host" .) | uniq | join " " -}}
 {{- end }}
 
 {{/* Every DNS name this app answers to: the public hosts + all in-cluster Service names.

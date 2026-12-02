@@ -1,9 +1,4 @@
-{{- /* One copy per site in .Values.sites; inside, "." is that site (see "argocd-task.site") */ -}}
-{{- range $name, $site := .Values.sites }}
-{{- $ctx := dict }}{{- include "argocd-task.site" (list $ $name $site $ctx) }}
-{{- with $ctx }}
----
-{{- if .Values.tls.caConfigMap.enabled }}
+{{- if .Values.tls.caConfigMap.enabled -}}
 # Public certificate of "ArgoCD Local CA" (no private key). Clients in this namespace
 # mount it to verify the app's server certificate.
 apiVersion: v1
@@ -15,7 +10,4 @@ metadata:
 data:
   ca.crt: |-
     {{- .Files.Get "files/ca.crt" | trim | nindent 4 }}
-{{- end }}
-
-{{- end }}
 {{- end }}
