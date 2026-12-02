@@ -9,10 +9,13 @@
 # GitOps: the active site lives in Git (`activeSite:` in the ApplicationSet's apps file), so the
 # script edits that file, commits it and pushes it. The ApplicationSet then passes the new value
 # to every site's Application, and on the next sync:
-#   - the new active site's IngressRouteTCP adds HostSNI(<site-less hostname>)
-#   - the old active site's IngressRouteTCP drops it
-# Nothing else changes: every site's certificate and nginx server_name always include the
-# site-less hostname, so no certificate is issued and no pod restarts.
+#   - the new active site's IngressRouteTCP adds HostSNI(<site-less hostname>), and its nginx
+#     server_name adds the site-less hostname
+#   - the old active site's IngressRouteTCP and nginx server_name drop it
+# Every site's certificate always includes the site-less hostname, so no certificate is
+# issued. The nginx config change rolls both sites' pods (no downtime: rolling update). The old
+# site then answers 421 for the site-less hostname, so a browser still connected to it retries
+# on a new connection, which Traefik routes to the new active site.
 # (Patching the IngressRouteTCPs with kubectl would not last: Argo CD's selfHeal reverts it.)
 #
 #   --no-push  commit only (push yourself, e.g. after review)

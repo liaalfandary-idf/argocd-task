@@ -60,7 +60,9 @@ PY
 
 for SITE in "${SITES[@]}"; do
   NS="${PROJECT}-${SERVICE}-${SITE}-${ENVIRONMENT}"
-  SET_ARGS=(--set-string "naming.project=$PROJECT,naming.service=$SERVICE,naming.site=$SITE,naming.env=$ENVIRONMENT")
+  # activeSite=$SITE: render as the active site, so server_name includes the site-less hostname
+  # too (a standby site leaves it out of server_name, but its certificate still needs it)
+  SET_ARGS=(--set-string "naming.project=$PROJECT,naming.service=$SERVICE,naming.site=$SITE,naming.env=$ENVIRONMENT,activeSite=$SITE")
 
   # Render the chart for this site and read "<name> <secret> <dns names...>" from it
   # (name = Deployment, secret = its "tls" volume, dns names = its nginx server_name)

@@ -21,14 +21,14 @@ spec:
     - name: curl
       image: curlimages/curl:8.17.0
       # Full certificate verification against ArgoCD Local CA, by Service DNS name
-      # and by every public hostname (the site-less one too: nginx serves it on every site)
+      # and by every public hostname this site serves (the site-less one only on the active site)
       command: ["sh", "-c"]
       args:
         - >-
           set -e;
           curl -fsS --cacert /etc/ca/ca.crt -o /dev/null
           https://{{ include "argocd-task.fullname" . }}.{{ .Release.Namespace }}.svc:{{ .Values.service.port }}/ &&
-          {{- range splitList " " (include "argocd-task.servedHosts" .) }}
+          {{- range splitList " " (include "argocd-task.routeHosts" .) }}
           curl -fsS --cacert /etc/ca/ca.crt -o /dev/null
           --connect-to {{ . }}:{{ $.Values.service.port }}:{{ include "argocd-task.fullname" $ }}:{{ $.Values.service.port }}
           https://{{ . }}:{{ $.Values.service.port }}/ &&

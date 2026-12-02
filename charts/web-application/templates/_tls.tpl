@@ -54,9 +54,9 @@
 {{- eq $a (toString .Values.naming.site) }}
 {{- end }}
 
-{{/* Every public hostname nginx serves and the certificate covers: this site's hosts + the
-     site-less one. Every site has the site-less one, active or not, so switching the active
-     site only moves the Traefik route: no new certificate, no pod restart. */}}
+{{/* Every public hostname the certificate covers: this site's hosts + the site-less one.
+     Every site's certificate has the site-less one, active or not, so switching the active
+     site never needs a new certificate. */}}
 {{- define "argocd-task.servedHosts" -}}
 {{- include "argocd-task.hosts" . }} {{ include "argocd-task.globalHost" . }}
 {{- end }}
@@ -70,11 +70,24 @@
 {{- end }}
 {{- end }}
 
-{{/* Every DNS name this app answers to: the served public hosts + all in-cluster Service names.
-     nginx's server_name uses this, and scripts/issue-tls-cert.sh reads it from the
-     rendered chart to build the certificate SANs, so they can never drift apart. */}}
-{{- define "argocd-task.dnsNames" -}}
+{{/* The in-cluster names of the Service: <svc>, <svc>.<ns>, <svc>.<ns>.svc, <svc>.<ns>.svc.cluster.local */}}
+{{- define "argocd-task.serviceNames" -}}
 {{- $svc := include "argocd-task.fullname" . -}}
 {{- $ns := .Release.Namespace -}}
-{{ include "argocd-task.servedHosts" . }} {{ $svc }} {{ $svc }}.{{ $ns }} {{ $svc }}.{{ $ns }}.svc {{ $svc }}.{{ $ns }}.svc.cluster.local
+{{ $svc }} {{ $svc }}.{{ $ns }} {{ $svc }}.{{ $ns }}.svc {{ $svc }}.{{ $ns }}.svc.cluster.local
+{{- end }}
+
+{{/* Every DNS name the certificate covers: the served public hosts + the in-cluster Service names */}}
+{{- define "argocd-task.dnsNames" -}}
+{{ include "argocd-task.servedHosts" . }} {{ include "argocd-task.serviceNames" . }}
+{{- end }}
+
+{{/* nginx's server_name: the same names Traefik routes here + the in-cluster Service names.
+     The site-less hostname is only here on the active site, so a standby site answers it
+     with 421 (catch-all server). After a switch, a browser that still has an HTTP/2
+     connection open to the old site (Traefik passthrough only routes new connections) gets
+     421 and retries on a new connection, which Traefik routes to the new active site.
+     scripts/issue-tls-cert.sh renders the chart as the active site, so this list equals dnsNames. */}}
+{{- define "argocd-task.serverNames" -}}
+{{ include "argocd-task.routeHosts" . }} {{ include "argocd-task.serviceNames" . }}
 {{- end }}

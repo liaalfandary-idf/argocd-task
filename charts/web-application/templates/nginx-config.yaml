@@ -33,7 +33,7 @@ data:
     server {
         listen {{ .Values.containerPort }} ssl;
         http2 on;
-        server_name {{ include "argocd-task.dnsNames" . }};
+        server_name {{ include "argocd-task.serverNames" . }};
         server_tokens off;
 
         # TLS: modern protocols and AEAD ciphers only

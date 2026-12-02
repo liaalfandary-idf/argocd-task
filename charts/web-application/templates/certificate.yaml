@@ -1,6 +1,8 @@
 {{- if .Values.tls.certManager.enabled }}
 # The server certificate, issued in the cluster by cert-manager into Secret <fullname>-tls.
-# Its names are the same dnsNames list nginx's server_name uses, so they can't drift apart.
+# Its names are the dnsNames list: every public hostname (the site-less one too, on every
+# site) + the in-cluster Service names. nginx's server_name is the same list, except that a
+# standby site leaves out the site-less hostname.
 apiVersion: cert-manager.io/v1
 kind: Certificate
 metadata:

@@ -105,13 +105,13 @@ The important settings, grouped by purpose:
 | Template | Creates | Notes |
 |---|---|---|
 | `_helpers.tpl` | name and label helpers | From `helm create` |
-| `_tls.tpl` | `argocd-task.naming`, `argocd-task.host`, `argocd-task.hosts`, `argocd-task.expectedNamespace`, `argocd-task.tlsSecretName`, `argocd-task.dnsNames` | `naming` validates the four naming values. `host` = `{project}.{env}.{service}.{site}.localhost` (no env for `prod`); `hosts` adds `extraHosts`. `dnsNames` = every host + `<svc>`, `<svc>.<ns>`, `<svc>.<ns>.svc`, `<svc>.<ns>.svc.cluster.local` |
+| `_tls.tpl` | `argocd-task.naming`, `argocd-task.host`, `argocd-task.hosts`, `argocd-task.expectedNamespace`, `argocd-task.tlsSecretName`, `argocd-task.dnsNames`, `argocd-task.serverNames` | `naming` validates the four naming values. `host` = `{project}.{env}.{service}.{site}.localhost` (no env for `prod`); `hosts` adds `extraHosts`. `dnsNames` (certificate) = every host + the site-less host + `<svc>`, `<svc>.<ns>`, `<svc>.<ns>.svc`, `<svc>.<ns>.svc.cluster.local`; `serverNames` (nginx) = the same, but the site-less host only on the active site |
 | `deployment.yaml` | Deployment | Mounts the page, nginx config and TLS Secret read-only (key file mode `0440`). The only writable paths are two `emptyDir` volumes, `/var/cache/nginx` and `/run`. Checksum annotations restart the pod when the page or config changes |
 | `service.yaml` | Service (ClusterIP) | Port 443 → container port `https` |
 | `ingressroutetcp.yaml` | Traefik `IngressRouteTCP` | ``HostSNI(`a`) \|\| HostSNI(`b`)…`` built from the hostnames, `tls.passthrough: true`. See [The ingress route](#the-ingress-route) |
-| `nginx-config.yaml` | ConfigMap `<fullname>-config` | `default.conf`: a catch-all server (answers `/healthz` for probes, `421` for anything else) and the main server for `dnsNames` |
+| `nginx-config.yaml` | ConfigMap `<fullname>-config` | `default.conf`: a catch-all server (answers `/healthz` for probes, `421` for anything else) and the main server for `serverNames` |
 | `configmap.yaml` | ConfigMap `<fullname>-html` | `index.html` and `styles.css`, rendered with `tpl` from `files/` |
-| `certificate.yaml` | cert-manager `Certificate` | Names = `dnsNames` (the same list as nginx's `server_name`), ECDSA P-256, `server auth` only. Sync wave `-1`: Argo CD waits until it's Ready before it applies the Deployment |
+| `certificate.yaml` | cert-manager `Certificate` | Names = `dnsNames` (nginx's `server_name` plus, on a standby site, the site-less hostname), ECDSA P-256, `server auth` only. Sync wave `-1`: Argo CD waits until it's Ready before it applies the Deployment |
 | `ca-configmap.yaml` | ConfigMap `<fullname>-ca` | The public CA certificate, for clients in the namespace |
 | `networkpolicy.yaml` | NetworkPolicy | Ingress from Traefik (and the test client) on port `https`; egress only back to those same peers |
 | `serviceaccount.yaml` | ServiceAccount | From `helm create`, with `automountServiceAccountToken: false` |
@@ -133,7 +133,7 @@ The main server block (`nginx-config.yaml`):
   `Cross-Origin-Resource-Policy`.
 - **Requests:** only `GET` and `HEAD` (others get `405`). Request bodies are capped at 1 KB,
   directory listing is off, and `server_tokens off` hides the nginx version.
-- **Host names:** requests for a name that isn't in `dnsNames` hit the catch-all server and
+- **Host names:** requests for a name that isn't in `serverNames` hit the catch-all server and
   get `421`.
 
 ### Certificates
@@ -281,7 +281,7 @@ one per deployment:
 |---|---|---|
 | `secretName` | `nginx-tls` (`argocd-task.tlsSecretName`) | The Secret cert-manager writes, and the Deployment mounts. Same name as before, so the Deployment didn't change |
 | `commonName` | `nginx` | Same CN as the old certificates |
-| `dnsNames` | the `argocd-task.dnsNames` helper | The same list nginx's `server_name` uses: the public hostname plus the 4 in-cluster Service names. They can't drift apart |
+| `dnsNames` | the `argocd-task.dnsNames` helper | Every public hostname (the site-less one too, on every site) plus the 4 in-cluster Service names. nginx's `server_name` is built from the same helpers |
 | `usages` | `digital signature`, `server auth` | Server certificate only, the same as the old ones |
 | `privateKey` | ECDSA 256, `rotationPolicy: Always` | A new key on every renewal |
 | `duration` | `19800h` (825 days) | The same lifetime as the other local certificates. Renewal is at 2/3, after about 550 days |
@@ -690,17 +690,25 @@ Each project/env has one more hostname without the site, `{project}.{env}.{servi
 | | Active site | Standby site |
 |---|---|---|
 | IngressRouteTCP | `HostSNI(<site hostname>) \|\| HostSNI(<site-less hostname>)` | `HostSNI(<site hostname>)` |
-| nginx `server_name` | site hostname + site-less hostname | the same |
+| nginx `server_name` | site hostname + site-less hostname | site hostname only (the site-less hostname gets `421`) |
 | Certificate SANs | site hostname + site-less hostname | the same |
 
-Only the route differs. Both sites always have the site-less hostname in their certificate and
-nginx config, so a switch only moves a Traefik route: cert-manager issues nothing, no pod restarts,
-and the standby site is ready to take over at any moment. In the chart:
+Both sites always have the site-less hostname in their certificate, so a switch never needs a
+new certificate and the standby site is ready to take over at any moment. A switch moves the
+Traefik route **and** the site-less hostname in nginx's `server_name`, which rolls both sites'
+pods (a rolling update, no downtime).
+
+Why nginx changes too: Traefik passes TLS through, so it only picks a site when a connection
+opens. Browsers keep HTTP/2 connections open and reuse one for any hostname its certificate
+covers, so after a switch a browser could keep sending the site-less hostname to the old site.
+The old site now answers `421 Misdirected Request`, and the browser retries on a new
+connection, which Traefik routes to the new active site. In the chart:
 
 - `_tls.tpl`: `argocd-task.globalHost` builds the site-less hostname, `argocd-task.isActive`
   compares `activeSite` with `naming.site` (and fails on an invalid `activeSite`),
-  `argocd-task.servedHosts` = site hosts + site-less host (used by `dnsNames`, so by nginx and the
-  Certificate, and by `helm test`), and `argocd-task.routeHosts` = what the IngressRouteTCP matches.
+  `argocd-task.servedHosts` = site hosts + site-less host (used by `dnsNames`, so by the
+  Certificate), `argocd-task.routeHosts` = what the IngressRouteTCP matches (and nginx's
+  `serverNames` and `helm test` use).
 - `NOTES.txt` says whether this site is the active one.
 
 **Where the value lives.** In Git, in the ApplicationSet's apps file, e.g.
