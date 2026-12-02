@@ -498,6 +498,11 @@ Differences from the app Applications:
 - **No `resources-finalizer`:** deleting the Application leaves Traefik or cert-manager running.
   Deleting cert-manager's CRDs would delete every `Certificate` in the cluster, and deleting
   Traefik would cut off every route, including Argo CD's own UI.
+- **`prune: false`** (with `selfHeal: true`): if a chart upgrade or a values change drops a
+  resource, Argo CD marks it "requires pruning" and shows the Application as OutOfSync instead of
+  deleting it, so a deletion (such as a CRD) always gets a human review. Prune by hand after
+  checking the list: Sync with "Prune" ticked, or `argocd app sync <name> --prune`. The app
+  Applications keep `prune: true`: their resources are disposable.
 - **`ServerSideApply=true`:** the CRDs are too large for a normal (client-side) apply.
 - **cert-manager's `startupapicheck` is off:** it's a Helm post-install Job; Argo CD's health
   checks already wait for the deployments.
